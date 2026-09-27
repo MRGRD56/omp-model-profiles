@@ -24,6 +24,7 @@ import {
 	type ModelBrowserItem,
 	type Settings,
 } from "@oh-my-pi/pi-coding-agent";
+import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 import { applyProfile, isProfileActive, snapshotLayerModelRoles, type ApplyModels, type ApplySession } from "./apply-profile";
 import type { ModelProfile, ProfileStore } from "./profile-store";
@@ -1168,7 +1169,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	}
 
 	#storage(): "global" | "project" {
-		return this.#deps.settings.get("modelRoleStorage") === "project" ? "project" : "global";
+		return cfgModelRoleStorage.get(this.#deps.settings);
 	}
 
 	#sortProfiles(profiles: readonly ModelProfile[]): ModelProfile[] {

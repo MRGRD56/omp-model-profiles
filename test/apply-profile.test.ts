@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { applyProfile, type ConcreteThinkingLevel, type ModelRef } from "../src/apply-profile";
 import type { ModelProfile } from "../src/profile-store";
-import { asSettings, FakeSettings } from "./fake-settings";
+import { testSettings } from "./test-settings";
 
 function profile(models: Record<string, string>): ModelProfile {
 	return { id: "p1", name: "P", models };
@@ -43,10 +42,7 @@ function providerModel(spec: string): ModelRef {
 
 describe("applyProfile", () => {
 	test("global mode replaces the complete layer and removes stale runtime roles", async () => {
-		const fake = new FakeSettings();
-		fake.roleStorage = "global";
-		fake.global = { default: "provider/old", "stale-role": "provider/stale" };
-		const settings = asSettings(fake);
+		const settings = testSettings({ global: { default: "provider/old", "stale-role": "provider/stale" } });
 		const models = resolvingModels(spec => providerModel(spec));
 		const recorded = session();
 
@@ -61,14 +57,13 @@ describe("applyProfile", () => {
 		expect(outcome.storage).toBe("global");
 		expect(settings.getModelRoles()).toEqual({ default: "provider/new", "future-role": "provider/future" });
 		expect(settings.getGlobalModelRole("stale-role")).toBeUndefined();
-		expect(fake.flushCalls).toBe(1);
 		expect(outcome.switchedDefault).toBe(true);
 		expect(outcome.defaultModel).toBe("provider/new");
 		expect(recorded.calls).toEqual([{ provider: "provider", id: "new" }]);
 	});
 
 	test("global apply updates the persisted layer and runtime override", async () => {
-		const settings = Settings.isolated({ modelRoleStorage: "global" });
+		const settings = testSettings();
 		settings.setModelRole("default", "provider/old");
 		settings.setModelRole("stale-role", "provider/stale");
 		settings.overrideModelRoles({ default: "provider/runtime" });
@@ -90,22 +85,23 @@ describe("applyProfile", () => {
 	});
 
 	test("does not switch the session before settings flush completes", async () => {
-		const fake = new FakeSettings();
+		const settings = testSettings();
+		const persist = settings.flush.bind(settings);
 		let releaseFlush!: () => void;
 		const flushGate = new Promise<void>(resolve => {
 			releaseFlush = resolve;
 		});
 		let flushStarted = false;
-		fake.flush = async () => {
+		settings.flush = async () => {
 			flushStarted = true;
 			await flushGate;
-			fake.flushCalls++;
+			await persist();
 		};
 
 		const recorded = session();
 		const pending = applyProfile(
 			profile({ default: "provider/new" }),
-			asSettings(fake),
+			settings,
 			resolvingModels(spec => providerModel(spec)),
 			recorded.api,
 		);
@@ -119,11 +115,12 @@ describe("applyProfile", () => {
 		expect(recorded.calls).toEqual([{ provider: "provider", id: "new" }]);
 	});
 
-	test("project mode calls only project setters/clearers and leaves global untouched", async () => {
-		const fake = new FakeSettings();
-		fake.roleStorage = "project";
-		fake.global = { default: "provider/global-default", "stale-role": "provider/stale" };
-		const settings = asSettings(fake);
+	test("project mode assigns the project layer and leaves global untouched", async () => {
+		const settings = testSettings({
+			modelRoleStorage: "project",
+			global: { default: "provider/global-default", "stale-role": "provider/stale" },
+			project: { "stale-role": "provider/project-stale" },
+		});
 		const models = resolvingModels(spec => providerModel(spec));
 
 		const outcome = await applyProfile(
@@ -135,17 +132,18 @@ describe("applyProfile", () => {
 
 		expect(outcome.ok).toBe(true);
 		expect(outcome.storage).toBe("project");
-		expect(settings.getProjectModelRole("default")).toBe("provider/new");
-		expect(settings.getProjectModelRole("future-role")).toBe("provider/future");
+		const projectRoles = settings.getProjectSettings().modelRoles as Record<string, string | null> | undefined;
+		expect(projectRoles?.default).toBe("provider/new");
+		expect(projectRoles?.["future-role"]).toBe("provider/future");
 		expect(settings.getProjectModelRole("stale-role")).toBeUndefined();
+		// A cleared project role falls back to the untouched global layer.
+		expect(settings.getModelRole("stale-role")).toBe("provider/stale");
 		expect(settings.getGlobalModelRole("default")).toBe("provider/global-default");
 		expect(settings.getGlobalModelRole("stale-role")).toBe("provider/stale");
-		expect(fake.setProjectCalls).toContain("future-role");
-		expect(fake.clearProjectCalls).toContain("stale-role");
 	});
 
 	test("unknown compile-time custom role is applied", async () => {
-		const settings = asSettings(Object.assign(new FakeSettings(), { roleStorage: "global" }));
+		const settings = testSettings();
 		const models = resolvingModels(spec => providerModel(spec));
 		const outcome = await applyProfile(
 			profile({ "brand-new-role": "provider/model" }),
@@ -158,10 +156,7 @@ describe("applyProfile", () => {
 	});
 
 	test("unavailable selector aborts before any mutation", async () => {
-		const fake = new FakeSettings();
-		fake.roleStorage = "global";
-		fake.global = { default: "provider/old", "stale-role": "provider/stale" };
-		const settings = asSettings(fake);
+		const settings = testSettings({ global: { default: "provider/old", "stale-role": "provider/stale" } });
 		const models = resolvingModels(spec => (spec === "missing/model" ? undefined : providerModel(spec)));
 		const recorded = session();
 
@@ -175,12 +170,11 @@ describe("applyProfile", () => {
 		expect(outcome.ok).toBe(false);
 		expect(outcome.unavailableRoles).toEqual(["default"]);
 		expect(settings.getModelRoles()).toEqual({ default: "provider/old", "stale-role": "provider/stale" });
-		expect(fake.flushCalls).toBe(0);
 		expect(recorded.calls).toHaveLength(0);
 	});
 
 	test("successful apply flushes and switches the live session to the resolved default", async () => {
-		const settings = asSettings(Object.assign(new FakeSettings(), { roleStorage: "global" }));
+		const settings = testSettings();
 		const models = resolvingModels(spec => providerModel(spec));
 		const recorded = session();
 		const outcome = await applyProfile(
@@ -195,7 +189,7 @@ describe("applyProfile", () => {
 		expect(recorded.thinkingLevel()).toBe("high");
 	});
 	test("preserves max thinking suffix when switching the live session model", async () => {
-		const settings = asSettings(Object.assign(new FakeSettings(), { roleStorage: "global" }));
+		const settings = testSettings();
 		const models = resolvingModels(spec => providerModel(spec));
 		const recorded = session();
 		const outcome = await applyProfile(

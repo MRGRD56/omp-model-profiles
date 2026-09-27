@@ -56,13 +56,15 @@ User profile data lives outside this repository. Relinking, upgrading, or reinst
 
 ## OMP integration contracts
 
-Minimum supported OMP version: 18.2.5.
+Minimum supported OMP version: 18.3.1.
 
 Use these upstream APIs directly:
 
 - `@oh-my-pi/pi-coding-agent/config/model-roles`
   - `getKnownRoleIds(settings)`
   - `getRoleInfo(role, settings)`
+- `@oh-my-pi/pi-coding-agent/config/model-settings`
+  - `cfgModelRoleStorage.get(settings)`
 - `@oh-my-pi/pi-tui/overlays/model-selector`
   - `parseModelString`
 - `@oh-my-pi/pi-coding-agent/config/settings`
@@ -70,7 +72,6 @@ Use these upstream APIs directly:
   - `Settings.setProjectModelRole`
   - `Settings.clearProjectModelRole`
   - `Settings.flush`
-  - `settings.get("modelRoleStorage")`
 - `@oh-my-pi/pi-coding-agent/modes/model-browser-source`
   - `createModelBrowserSource`
 - `@oh-my-pi/pi-coding-agent`

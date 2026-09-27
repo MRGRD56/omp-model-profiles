@@ -1,3 +1,4 @@
+import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -31,10 +32,6 @@ export interface ApplyOutcome {
 	warning?: string;
 }
 
-function storageMode(settings: Settings): "global" | "project" {
-	return settings.get("modelRoleStorage") === "project" ? "project" : "global";
-}
-
 /** Exact non-empty role selectors from one persisted Settings layer. */
 export function snapshotLayerModelRoles(
 	settings: Settings,
@@ -65,7 +62,7 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 	models: ApplyModels<M>,
 	session: ApplySession<M>,
 ): Promise<ApplyOutcome> {
-	const storage = storageMode(settings);
+	const storage = cfgModelRoleStorage.get(settings);
 
 	const unavailable: string[] = [];
 	for (const [role, selector] of Object.entries(profile.models)) {

@@ -7,7 +7,7 @@ import type { ModelBrowserItem } from "@oh-my-pi/pi-coding-agent";
 import { ProfilesDialog } from "../src/profiles-dialog";
 import { ProfileStore } from "../src/profile-store";
 import type { ModelRef } from "../src/apply-profile";
-import { asSettings, FakeSettings } from "./fake-settings";
+import { testSettings } from "./test-settings";
 
 let dir: string;
 
@@ -105,16 +105,14 @@ describe("ProfilesDialog", () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 
-		const settings = new FakeSettings();
-		settings.roleStorage = "global";
-		settings.global = { default: "provider-a/model-1" };
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 
 		const models = fakeModels();
 		const setModelCalls: ModelRef[] = [];
 		let closed = false;
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models,
 			pi: {
 				setModel: async model => {
@@ -215,12 +213,11 @@ describe("ProfilesDialog", () => {
 		await store.create({ default: "provider-a/model-1" }, "Alpha");
 		await store.create({ default: "provider-a/model-1" }, "Beta");
 
-		const settings = new FakeSettings();
-		settings.global = { default: "provider-a/model-1" };
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 		let switched = 0;
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models: fakeModels(),
 			pi: {
 				setModel: async () => {
@@ -277,7 +274,7 @@ describe("ProfilesDialog", () => {
 
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(new FakeSettings()),
+			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -309,7 +306,7 @@ describe("ProfilesDialog", () => {
 
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(new FakeSettings()),
+			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -333,7 +330,7 @@ describe("ProfilesDialog", () => {
 		let closed = false;
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(new FakeSettings()),
+			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {
@@ -349,7 +346,7 @@ describe("ProfilesDialog", () => {
 		await store.load();
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(new FakeSettings()),
+			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -399,11 +396,10 @@ describe("ProfilesDialog", () => {
 		await store.markUsed(active.id, 1000);
 		await store.markUsed(recent.id, 2000);
 
-		const settings = new FakeSettings();
-		settings.global = { default: "provider-a/model-1" };
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -420,7 +416,7 @@ describe("ProfilesDialog", () => {
 
 		const reopened = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -435,11 +431,10 @@ describe("ProfilesDialog", () => {
 		await store.create({ default: "provider-a/model-1" }, "Active");
 		const other = await store.create({ default: "provider-a/model-2" }, "Other");
 
-		const settings = new FakeSettings();
-		settings.global = { default: "provider-a/model-1" };
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -449,7 +444,7 @@ describe("ProfilesDialog", () => {
 		expect(rendered).toContain("✓");
 		expect(rendered).toContain("ACTIVE");
 		expect(rendered).toContain("[ + New profile ]");
-		settings.global = { default: "provider-a/model-2" };
+		settings.setModelRole("default", "provider-a/model-2");
 		rendered = dialog.render(60).join("\n");
 		const activeLine = rendered.split("\n").find(line => line.includes("Active"));
 		const otherLine = rendered.split("\n").find(line => line.includes("Other"));
@@ -484,15 +479,16 @@ describe("ProfilesDialog", () => {
 			"Roles",
 		);
 
-		const settings = new FakeSettings();
-		settings.cycleOrder = ["designer", "title"];
-		settings.global = {
-			default: "provider-a/model-1:high",
-			designer: "provider-a/model-2",
-		};
+		const settings = testSettings({
+			cycleOrder: ["designer", "title"],
+			global: {
+				default: "provider-a/model-1:high",
+				designer: "provider-a/model-2",
+			},
+		});
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -520,7 +516,7 @@ describe("ProfilesDialog", () => {
 		const profile = await store.create({ default: "provider-a/model-1:high" }, "Work");
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(new FakeSettings()),
+			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -610,7 +606,7 @@ describe("ProfilesDialog", () => {
 			let closed = 0;
 			const dialog = new ProfilesDialog(tui, theme, {
 				store,
-				settings: asSettings(new FakeSettings()),
+				settings: testSettings(),
 				models: fakeModels(),
 				pi: { setModel: async () => true, setThinkingLevel: () => {} },
 				done: () => closed++,
@@ -627,7 +623,7 @@ describe("ProfilesDialog", () => {
 		await store.load();
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
-			settings: asSettings(new FakeSettings()),
+			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -666,13 +662,11 @@ describe("ProfilesDialog", () => {
 		};
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
-		const settings = new FakeSettings();
-		settings.roleStorage = "global";
-		settings.global = { default: "provider-a/model-1" };
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 
 		const dialog = new ProfilesDialog(localTui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
@@ -713,12 +707,11 @@ describe("ProfilesDialog", () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		await store.create({ default: "provider-a/model-1" }, "Work");
-		const settings = new FakeSettings();
-		settings.global = { default: "provider-a/model-1" };
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 		let closed = false;
 		const dialog = new ProfilesDialog(localTui, theme, {
 			store,
-			settings: asSettings(settings),
+			settings,
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {
@@ -766,7 +759,7 @@ describe("ProfilesDialog", () => {
 		await store.create({ default: "provider-a/model-1" }, "Work");
 		const dialog = new ProfilesDialog(localTui, theme, {
 			store,
-			settings: asSettings(new FakeSettings()),
+			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
