@@ -38,6 +38,16 @@ Alternatively, restart OMP. Confirm the extension is enabled with:
 omp plugin list --json
 ```
 
+## Updating
+
+This extension ships a prebuilt entrypoint (`src/extension.js`), so an installation never needs a build step. To update an existing installation to the current published source, reinstall it with `--force`:
+
+```sh
+omp plugin install github:MRGRD56/omp-model-profiles --force
+```
+
+Then reload plugins or restart OMP and verify `/profiles`. Stored profiles in `model-profiles.yml` are user data and are never removed or rewritten by an update.
+
 ## Usage
 
 Open the interface with:
@@ -72,3 +82,27 @@ modelProfilesExtension:
 ```
 
 Profiles are stored in `model-profiles.yml` inside the active OMP agent directory. The file follows the active OMP profile and honors XDG and `PI_CODING_AGENT_DIR` configuration.
+
+## Development
+
+Compiled OMP 18.6.0 exposes only part of its `@oh-my-pi/*` package graph to extensions: package roots, the `pi-coding-agent` config/modes/utils subpaths, and the `pi-catalog` subpaths. `@oh-my-pi/pi-tui/thinking` and `@oh-my-pi/pi-tui/overlays/model-selector` are not exposed, and neither is `@oh-my-pi/pi-agent-core/thinking`.
+
+The extension therefore ships a compiled entrypoint, `src/extension.js`, built from the authored source `src/index.ts` by `scripts/build.ts`:
+
+- The two unavailable `pi-tui` modules are inlined from the installed upstream package.
+- Their `@oh-my-pi/pi-agent-core/thinking` import is rewritten to the exposed `@oh-my-pi/pi-agent-core` root, which re-exports `ThinkingLevel`. No local copy of the enum is embedded.
+- Every other host import stays external and is resolved by OMP at runtime, so the extension never bundles a second copy of the host runtime.
+- Missing upstream source modules fail the build; typechecking verifies the APIs used by the authored source.
+
+From the repository root:
+
+```sh
+bun install
+bun run build      # regenerate src/extension.js
+bun run typecheck  # builds first, then runs tsc --noEmit
+bun test
+```
+
+`src/extension.js` is a committed build artifact and must be regenerated after any source change; do not edit it by hand. Since local development uses `omp plugin link .`, and the link resolves the manifest entrypoint `./src/extension.js`, rebuild and reload the extension after edits.
+
+The compiled entrypoint has been smoke-tested in OMP 18.3.1 and 18.6.0: opening `/profiles`, choosing a model and reasoning effort, and applying a profile. Cancelling a nested selection back to the editor was also verified on OMP 18.6.0.

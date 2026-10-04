@@ -15,14 +15,15 @@ The active profile indicator is derived by comparing the current settings with e
 
 ## Project layout
 
-- `src/index.ts` registers the command and shortcut and opens the TUI.
+- `src/index.ts` is the authored entrypoint: it registers the command and shortcut and opens the TUI.
 - `src/profiles-dialog.ts` owns rendering, keyboard input, profile actions, model selection, and effort selection.
 - `src/profile-store.ts` validates and persists the versioned YAML profile file.
 - `src/apply-profile.ts` resolves selectors, updates the selected settings layer, flushes settings, and switches the active session model when required.
 - `src/roles.ts` obtains ordered role IDs, display names, tags, and current assignments from OMP.
+- `src/extension.js` is the compiled entrypoint OMP loads, built from `src/index.ts` by `scripts/build.ts`. It is a committed build artifact; do not edit it by hand.
 - `test/` contains behavior-focused Bun tests and test settings helpers.
 - `docs/` contains public documentation assets.
-- `package.json` declares `src/index.ts` as the OMP extension entrypoint.
+- `package.json` declares the compiled `src/extension.js` in `omp.extensions`.
 
 Keep runtime extension code under `src/`. Keep tests, package metadata, and documentation at the repository root.
 
@@ -90,6 +91,19 @@ Use these upstream APIs directly:
 
 Missing exports are compatibility failures. Do not add local fallback implementations that conceal an unsupported OMP version.
 
+### Compiled entrypoint and host module graph
+
+OMP loads `src/extension.js`, built from `src/index.ts` by `scripts/build.ts`. Authored source keeps importing the OMP APIs listed above directly; keep those imports as they are.
+
+The OMP runtime does not expose its whole `@oh-my-pi/*` package graph to extensions. `@oh-my-pi/pi-tui/thinking`, `@oh-my-pi/pi-tui/overlays/model-selector`, and `@oh-my-pi/pi-agent-core/thinking` are unavailable at runtime, so the build:
+
+- inlines the two unavailable `pi-tui` leaf modules from the installed upstream package, and
+- rewrites their `@oh-my-pi/pi-agent-core/thinking` import to the exposed `@oh-my-pi/pi-agent-core` root, which re-exports `ThinkingLevel`. Never embed a local copy of that enum.
+
+Every other host import stays external and is resolved by OMP at runtime. Do not import additional unexposed host modules, do not convert the inlined modules back into bare runtime imports, and do not add fallback implementations. If an upstream module or export moves or disappears, the build must fail explicitly instead of shipping a broken or fallback entrypoint.
+
+Development OMP packages are pinned to exact `18.6.0` versions so the compiled entrypoint is built deterministically against a known upstream source tree. The supported host floor stays `>=18.3.1` in `peerDependencies`; do not raise it without verifying the APIs against the real host.
+
 Role handling must remain dynamic:
 
 - Never copy or maintain a built-in role enum in this extension.
@@ -137,6 +151,8 @@ When changing the UI:
    bun test
    ```
 
+   `bun run typecheck` runs `bun run build` first, which regenerates `src/extension.js` from the current sources.
+
 6. Refresh the linked OMP installation:
 
    ```sh
@@ -159,13 +175,14 @@ Do not consider a change complete after tests alone. The extension must also loa
 
 ### Linked checkout: current installation flow
 
-This repository is currently installed with `omp plugin link .`. OMP creates a user-level link to the working tree instead of copying the source. Source edits therefore do not require a package reinstall, but the running OMP process must reload the extension.
+This repository is currently installed with `omp plugin link .`. OMP creates a user-level link to the working tree instead of copying the source. Source edits therefore do not require a package reinstall, but the compiled `src/extension.js` must be rebuilt and the running OMP process must reload the extension.
 
 After updating the checkout, run from the repository root:
 
 ```sh
 git pull --ff-only
 bun install
+bun run build
 omp plugin link .
 omp plugin list --json
 ```
@@ -181,8 +198,9 @@ If reload is unavailable or fails, restart OMP. Open `/profiles` once to confirm
 Notes:
 
 - `bun install` is required when `package.json` or `bun.lock` changed and is safe to run for every update.
+- `bun run build` regenerates `src/extension.js` from the current checkout. Run it after any source change; `bun run typecheck` also does this.
 - `omp plugin link .` is idempotent. Run it after every update so manifest or entrypoint changes are reflected in the installation.
-- `omp plugin list --json` must show exactly one enabled entry named `omp-model-profiles`, with `./src/index.ts` in `manifest.extensions`, pointing to the intended checkout.
+- `omp plugin list --json` must show exactly one enabled entry named `omp-model-profiles`, with `./src/extension.js` in `manifest.extensions`, pointing to the intended checkout.
 - Do not copy source files into OMP's plugin directory manually. That creates version drift and bypasses the linked workflow.
 - Do not delete `model-profiles.yml` during an update; it is user data and is not part of the checkout.
 
@@ -209,11 +227,12 @@ Then reload plugins or restart OMP and verify `/profiles`. The GitHub shorthand 
 After every repository change:
 
 1. If `package.json` or `bun.lock` changed, run `bun install`.
-2. Run `bun run typecheck` and require zero errors.
-3. Run `bun test` and require all tests to pass.
-4. Run `omp plugin link .` from the repository root.
-5. Run `omp plugin list --json` and verify the enabled entry, repository link, and `./src/index.ts` manifest entrypoint.
-6. Reload a live OMP session with `/reload-plugins` or restart OMP.
-7. Open `/profiles` and smoke-test the behavior affected by the change.
+2. Run `bun run typecheck`. It rebuilds `src/extension.js` from the current sources and must report zero type errors.
+3. Commit the regenerated `src/extension.js`; it is the entrypoint OMP loads.
+4. Run `bun test` and require all tests to pass.
+5. Run `omp plugin link .` from the repository root.
+6. Run `omp plugin list --json` and verify the enabled entry, repository link, and `./src/extension.js` manifest entrypoint.
+7. Reload a live OMP session with `/reload-plugins` or restart OMP.
+8. Open `/profiles` and smoke-test the behavior affected by the change.
 
-The linked working tree is the installed extension. Never maintain a separate copied build.
+The linked working tree is the installed extension, and OMP loads its committed `src/extension.js`. Rebuild that entrypoint after source edits instead of copying files into the plugin directory. Never maintain a separate copied build.
