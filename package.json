@@ -1,6 +1,6 @@
 {
 	"name": "omp-model-profiles",
-	"version": "0.2.1",
+	"version": "0.3.0",
 	"private": true,
 	"type": "module",
 	"description": "Save, edit and apply whole model-role assignment sets as named profiles.",

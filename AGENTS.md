@@ -64,6 +64,7 @@ Use these upstream APIs directly:
 - `@oh-my-pi/pi-coding-agent/config/model-roles`
   - `getKnownRoleIds(settings)`
   - `getRoleInfo(role, settings)`
+  - `roleCandidatePool(role, settings, registry)`
 - `@oh-my-pi/pi-coding-agent/config/model-settings`
   - `cfgModelRoleStorage.get(settings)`
 - `@oh-my-pi/pi-tui/overlays/model-selector`
@@ -75,6 +76,7 @@ Use these upstream APIs directly:
   - `Settings.flush`
 - `@oh-my-pi/pi-coding-agent/modes/model-browser-source`
   - `createModelBrowserSource`
+  - `resolveRoleValue(selector, models)`
 - `@oh-my-pi/pi-coding-agent`
   - `buildBrowserItems`
   - `ModelBrowser`
@@ -110,6 +112,8 @@ Role handling must remain dynamic:
 - Include built-in roles, configured custom roles, cycle-order roles, model-tag roles, and profile-only roles.
 - Resolve role labels and tags through `getRoleInfo`.
 - Preserve profile-only roles even when the current OMP configuration no longer knows them.
+- Build picker candidates and resolve profile selectors per role through `roleCandidatePool` and `createModelBrowserSource().resolveRoleValue`, never through `ctx.models` or another chat-only model list. This keeps image, speech, dictation, and future role model kinds working without a local kind map.
+- Pass `ctx.modelRegistry` to the role model catalog; `ctx.models.list()` and `ctx.models.resolve()` only see chat models.
 
 Settings handling:
 

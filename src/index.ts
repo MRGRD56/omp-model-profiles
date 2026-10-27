@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { KeyId } from "@oh-my-pi/pi-tui";
 import { LoadingProfilesDialog } from "./loading-profiles-dialog";
+import { createRoleModelCatalog } from "./model-catalog";
 import { ProfileStore } from "./profile-store";
 import { ProfilesDialog } from "./profiles-dialog";
 
@@ -52,7 +53,7 @@ async function openProfiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 					return new ProfilesDialog(tui, theme, {
 						store,
 						settings: pi.pi.settings,
-						models: ctx.models,
+						models: createRoleModelCatalog(pi.pi.settings, ctx.modelRegistry),
 						pi,
 						done: () => done(undefined),
 					});

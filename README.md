@@ -9,6 +9,7 @@ An [Oh My Pi](https://github.com/can1357/oh-my-pi) extension for saving and swit
 - Save the current model-role assignments as a named profile.
 - Apply a complete profile in one action.
 - Edit individual role assignments with OMP's model browser.
+- Pick models OMP accepts for the role, including image, speech, and dictation models, and any model kind a future OMP release adds.
 - Rename, search, and delete profiles.
 - Support built-in and custom OMP roles without maintaining a fixed role list.
 - Respect OMP's global or project model-role storage mode.
@@ -105,4 +106,4 @@ bun test
 
 `src/extension.js` is a committed build artifact and must be regenerated after any source change; do not edit it by hand. Since local development uses `omp plugin link .`, and the link resolves the manifest entrypoint `./src/extension.js`, rebuild and reload the extension after edits.
 
-The compiled entrypoint has been smoke-tested in OMP 18.3.1 and 18.6.0: opening `/profiles`, choosing a model and reasoning effort, and applying a profile. Cancelling a nested selection back to the editor was also verified on OMP 18.6.0.
+The compiled entrypoint has been smoke-tested in OMP 18.13.1: opening `/profiles`, navigating roles, selecting models and reasoning effort, and role-scoped selection for the `image` and `speech` roles. The role metadata APIs used for that filtering exist from OMP 18.3.1, the declared minimum.

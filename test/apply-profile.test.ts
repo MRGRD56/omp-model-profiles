@@ -7,7 +7,7 @@ function profile(models: Record<string, string>): ModelProfile {
 	return { id: "p1", name: "P", models };
 }
 
-function resolvingModels(resolve: (spec: string) => ModelRef | undefined) {
+function resolvingModels(resolve: (role: string, spec: string) => ModelRef | undefined) {
 	return { resolve };
 }
 
@@ -43,7 +43,7 @@ function providerModel(spec: string): ModelRef {
 describe("applyProfile", () => {
 	test("global mode replaces the complete layer and removes stale runtime roles", async () => {
 		const settings = testSettings({ global: { default: "provider/old", "stale-role": "provider/stale" } });
-		const models = resolvingModels(spec => providerModel(spec));
+		const models = resolvingModels((_role, spec) => providerModel(spec));
 		const recorded = session();
 
 		const outcome = await applyProfile(
@@ -72,7 +72,7 @@ describe("applyProfile", () => {
 		const outcome = await applyProfile(
 			profile({ default: "provider/new" }),
 			settings,
-			resolvingModels(spec => providerModel(spec)),
+			resolvingModels((_role, spec) => providerModel(spec)),
 			recorded.api,
 		);
 
@@ -102,7 +102,7 @@ describe("applyProfile", () => {
 		const pending = applyProfile(
 			profile({ default: "provider/new" }),
 			settings,
-			resolvingModels(spec => providerModel(spec)),
+			resolvingModels((_role, spec) => providerModel(spec)),
 			recorded.api,
 		);
 
@@ -121,7 +121,7 @@ describe("applyProfile", () => {
 			global: { default: "provider/global-default", "stale-role": "provider/stale" },
 			project: { "stale-role": "provider/project-stale" },
 		});
-		const models = resolvingModels(spec => providerModel(spec));
+		const models = resolvingModels((_role, spec) => providerModel(spec));
 
 		const outcome = await applyProfile(
 			profile({ default: "provider/new", "future-role": "provider/future" }),
@@ -144,7 +144,7 @@ describe("applyProfile", () => {
 
 	test("unknown compile-time custom role is applied", async () => {
 		const settings = testSettings();
-		const models = resolvingModels(spec => providerModel(spec));
+		const models = resolvingModels((_role, spec) => providerModel(spec));
 		const outcome = await applyProfile(
 			profile({ "brand-new-role": "provider/model" }),
 			settings,
@@ -155,9 +155,37 @@ describe("applyProfile", () => {
 		expect(settings.getModelRoles()).toEqual({ "brand-new-role": "provider/model" });
 	});
 
+	test("resolves non-chat role selectors against that role's own model pool", async () => {
+		const settings = testSettings();
+		const resolvedByRole: Array<{ role: string; spec: string }> = [];
+		const models = resolvingModels((role, spec) => {
+			resolvedByRole.push({ role, spec });
+			if (role === "image") return { provider: "openai", id: "gpt-image-1" };
+			if (role === "default") return { provider: "anthropic", id: "claude" };
+			return undefined;
+		});
+		const recorded = session();
+
+		const outcome = await applyProfile(
+			profile({ default: "anthropic/claude", image: "openai/gpt-image-1" }),
+			settings,
+			models,
+			recorded.api,
+		);
+
+		expect(outcome.ok).toBe(true);
+		expect(settings.getModelRoles()).toEqual({
+			default: "anthropic/claude",
+			image: "openai/gpt-image-1",
+		});
+		expect(resolvedByRole).toContainEqual({ role: "image", spec: "openai/gpt-image-1" });
+		// Only the chat default becomes the session model; a media assignment must not replace it.
+		expect(recorded.calls).toEqual([{ provider: "anthropic", id: "claude" }]);
+	});
+
 	test("unavailable selector aborts before any mutation", async () => {
 		const settings = testSettings({ global: { default: "provider/old", "stale-role": "provider/stale" } });
-		const models = resolvingModels(spec => (spec === "missing/model" ? undefined : providerModel(spec)));
+		const models = resolvingModels((_role, spec) => (spec === "missing/model" ? undefined : providerModel(spec)));
 		const recorded = session();
 
 		const outcome = await applyProfile(
@@ -175,7 +203,7 @@ describe("applyProfile", () => {
 
 	test("successful apply flushes and switches the live session to the resolved default", async () => {
 		const settings = testSettings();
-		const models = resolvingModels(spec => providerModel(spec));
+		const models = resolvingModels((_role, spec) => providerModel(spec));
 		const recorded = session();
 		const outcome = await applyProfile(
 			profile({ default: "anthropic/claude:high" }),
@@ -190,7 +218,7 @@ describe("applyProfile", () => {
 	});
 	test("preserves max thinking suffix when switching the live session model", async () => {
 		const settings = testSettings();
-		const models = resolvingModels(spec => providerModel(spec));
+		const models = resolvingModels((_role, spec) => providerModel(spec));
 		const recorded = session();
 		const outcome = await applyProfile(
 			profile({ default: "openai-codex/gpt-5.6-luna:max" }),

@@ -26,7 +26,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent";
 import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
-import { applyProfile, isProfileActive, snapshotLayerModelRoles, type ApplyModels, type ApplySession } from "./apply-profile";
+import { applyProfile, isProfileActive, snapshotLayerModelRoles, type ApplySession } from "./apply-profile";
+import type { RoleModelCatalog } from "./model-catalog";
 import type { ModelProfile, ProfileStore } from "./profile-store";
 import { nextFreeName } from "./profile-store";
 import { orderedRoleIds, roleDisplayName, roleTag, snapshotModelRoles } from "./roles";
@@ -41,7 +42,7 @@ type PickerEffort = NonNullable<PickerModel["thinking"]>["efforts"][number];
 export interface ProfilesDialogDeps<M extends PickerModel = PickerModel> {
 	store: ProfileStore;
 	settings: Settings;
-	models: ApplyModels<M> & { list(): M[] };
+	models: RoleModelCatalog<M>;
 	pi: ApplySession<M>;
 	done: () => void;
 }
@@ -979,12 +980,12 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#error = undefined;
 		this.#notice = undefined;
 
-		const models = [...this.#deps.models.list()];
+		const models = [...this.#deps.models.list(role)];
 		const items = buildBrowserItems(models);
 		sortModelItems(items);
 
 		const currentSelector = profile.models[role];
-		const currentModel = currentSelector ? this.#deps.models.resolve(currentSelector) : undefined;
+		const currentModel = currentSelector ? this.#deps.models.resolve(role, currentSelector) : undefined;
 		const currentBaseSelector = currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined;
 		const resolvedSelector = currentBaseSelector && items.some(item => item.selector === currentBaseSelector)
 			? currentBaseSelector
@@ -995,7 +996,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		const browser = new ModelBrowser(createModelBrowserSource(this.#deps.settings), {
 			showProvider: true,
 			markOverContext: false,
-			emptyText: () => "  No authenticated models available",
+			emptyText: () => "  No authenticated models available for this role",
 		});
 		browser.setCurrentSelector(resolvedSelector);
 		browser.setItems(items);

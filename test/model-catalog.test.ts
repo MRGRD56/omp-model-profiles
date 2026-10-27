@@ -1,0 +1,56 @@
+import { describe, expect, test } from "bun:test";
+import { createRoleModelCatalog, type HostModel, type HostModelRegistry } from "../src/model-catalog";
+import { testSettings } from "./test-settings";
+
+function model(provider: string, id: string, kind?: HostModel["kind"]): HostModel {
+	return {
+		provider,
+		id,
+		name: id,
+		kind,
+		api: "openai-responses",
+		baseUrl: "",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	} as HostModel;
+}
+
+function registry(models: readonly HostModel[]): HostModelRegistry {
+	return {
+		getError: () => undefined,
+		getAvailable: () => [...models],
+		getAll: () => [...models],
+	} as unknown as HostModelRegistry;
+}
+
+const chat = model("anthropic", "claude");
+const image = model("openai", "gpt-image-1", "image");
+const speech = model("openai", "tts-1", "tts");
+const dictation = model("openai", "whisper-1", "stt");
+const search = model("openai", "web-search", "search");
+const hostModels = [chat, image, speech, dictation, search];
+
+describe("role model catalog", () => {
+	test("limits every role to the model kinds OMP accepts for it", () => {
+		const models = createRoleModelCatalog(testSettings(), registry(hostModels));
+
+		expect(models.list("default").map(entry => entry.id)).toEqual(["claude"]);
+		expect(models.list("image").map(entry => entry.id)).toEqual(["gpt-image-1"]);
+		expect(models.list("speech").map(entry => entry.id)).toEqual(["tts-1"]);
+		expect(models.list("dictation").map(entry => entry.id)).toEqual(["whisper-1"]);
+		expect(models.list("web").map(entry => entry.id)).toEqual(["web-search"]);
+	});
+
+	test("resolves a selector only against its role's eligible models", () => {
+		const models = createRoleModelCatalog(testSettings(), registry(hostModels));
+
+		expect(models.resolve("image", "openai/gpt-image-1")).toMatchObject({ provider: "openai", id: "gpt-image-1" });
+		expect(models.resolve("speech", "openai/tts-1")).toMatchObject({ provider: "openai", id: "tts-1" });
+		// A media model must never resolve as the chat default, and vice versa.
+		expect(models.resolve("default", "openai/gpt-image-1")).toBeUndefined();
+		expect(models.resolve("image", "anthropic/claude")).toBeUndefined();
+	});
+});

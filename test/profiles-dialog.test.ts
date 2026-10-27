@@ -66,12 +66,13 @@ const theme = {
 
 type TestModel = ModelBrowserItem["model"];
 
-function fakeModel(provider: string, id: string): TestModel {
+function fakeModel(provider: string, id: string, kind?: TestModel["kind"]): TestModel {
 	const reasoning = id === "model-1";
 	return {
 		provider,
 		id,
 		name: id,
+		kind,
 		api: "openai-responses",
 		baseUrl: "",
 		reasoning,
@@ -90,13 +91,16 @@ function fakeModel(provider: string, id: string): TestModel {
 }
 
 function fakeModels() {
-	const list: TestModel[] = [];
-	for (let i = 1; i <= 15; i++) list.push(fakeModel("provider-a", `model-${i}`));
-	for (let i = 1; i <= 10; i++) list.push(fakeModel("provider-b", `model-${i}`));
+	const chat: TestModel[] = [];
+	for (let i = 1; i <= 15; i++) chat.push(fakeModel("provider-a", `model-${i}`));
+	for (let i = 1; i <= 10; i++) chat.push(fakeModel("provider-b", `model-${i}`));
+	const image = [fakeModel("provider-c", "image-1", "image"), fakeModel("provider-c", "image-2", "image")];
 	return {
-		list: () => [...list],
-		resolve: (spec: string) =>
-			list.find(model => spec === `${model.provider}/${model.id}` || spec.startsWith(`${model.provider}/${model.id}:`)),
+		list: (role: string) => [...(role === "image" ? image : chat)],
+		resolve: (role: string, spec: string) =>
+			(role === "image" ? image : chat).find(
+				model => spec === `${model.provider}/${model.id}` || spec.startsWith(`${model.provider}/${model.id}:`),
+			),
 	};
 }
 
@@ -572,6 +576,37 @@ describe("ProfilesDialog", () => {
 		await dialog.processInput("\x1b[3~");
 		expect(dialog.debugState().mode).toBe("browse");
 		expect(store.profiles[0]?.models.default).toBeUndefined();
+	});
+
+	test("model picker offers only models eligible for the selected role", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({ default: "provider-a/model-1", image: "provider-c/image-1" }, "Media");
+		const dialog = new ProfilesDialog(tui, theme, {
+			store,
+			settings: testSettings({ global: { default: "provider-a/model-1" } }),
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\t");
+		for (let i = 0; i < 40 && dialog.debugState().selectedRole !== "image"; i++) {
+			await dialog.processInput("\x1b[B");
+		}
+		expect(dialog.debugState().selectedRole).toBe("image");
+
+		await dialog.processInput("\n");
+		expect(dialog.debugState().mode).toBe("pick-model");
+		let picker = dialog.debugState().pickModel as Record<string, unknown>;
+		expect(picker.filteredItemCount).toBe(2);
+		expect(picker.resolvedCurrentSelector).toBe("provider-c/image-1");
+
+		for (const ch of "image-2") await dialog.processInput(ch);
+		picker = dialog.debugState().pickModel as Record<string, unknown>;
+		expect(picker.filteredItemCount).toBe(1);
+		await dialog.processInput("\n");
+		expect(store.profiles[0]?.models.image).toBe("provider-c/image-2");
 	});
 
 	test("Ctrl+C closes from every nested screen", async () => {

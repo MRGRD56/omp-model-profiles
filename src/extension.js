@@ -145,6 +145,17 @@ class LoadingProfilesDialog {
   }
 }
 
+// src/model-catalog.ts
+import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
+function createRoleModelCatalog(settings, registry) {
+  const source = createModelBrowserSource(settings);
+  return {
+    list: (role) => roleCandidatePool(role, settings, registry),
+    resolve: (role, selector) => source.resolveRoleValue(selector, roleCandidatePool(role, settings, registry)).model
+  };
+}
+
 // src/profile-store.ts
 import * as fs from "fs/promises";
 import * as path from "path";
@@ -546,7 +557,7 @@ import {
   sortModelItems
 } from "@oh-my-pi/pi-coding-agent";
 import { cfgModelRoleStorage as cfgModelRoleStorage2 } from "@oh-my-pi/pi-coding-agent/config/model-settings";
-import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
+import { createModelBrowserSource as createModelBrowserSource2 } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 
 // src/apply-profile.ts
 import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
@@ -592,7 +603,7 @@ async function applyProfile(profile, settings, models, session) {
   const storage = cfgModelRoleStorage.get(settings);
   const unavailable = [];
   for (const [role, selector] of Object.entries(profile.models)) {
-    if (selector.length > 0 && !models.resolve(selector)) {
+    if (selector.length > 0 && !models.resolve(role, selector)) {
       unavailable.push(role);
     }
   }
@@ -622,7 +633,7 @@ async function applyProfile(profile, settings, models, session) {
   let defaultModel;
   let warning;
   if (defaultSelector) {
-    const model = models.resolve(defaultSelector);
+    const model = models.resolve("default", defaultSelector);
     if (model) {
       const ok = await session.setModel(model);
       if (ok) {
@@ -1444,19 +1455,19 @@ class ProfilesDialog {
     this.#pickRole = role;
     this.#error = undefined;
     this.#notice = undefined;
-    const models = [...this.#deps.models.list()];
+    const models = [...this.#deps.models.list(role)];
     const items = buildBrowserItems(models);
     sortModelItems(items);
     const currentSelector = profile.models[role];
-    const currentModel = currentSelector ? this.#deps.models.resolve(currentSelector) : undefined;
+    const currentModel = currentSelector ? this.#deps.models.resolve(role, currentSelector) : undefined;
     const currentBaseSelector = currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined;
     const resolvedSelector = currentBaseSelector && items.some((item) => item.selector === currentBaseSelector) ? currentBaseSelector : undefined;
     this.#pickOriginalSelector = currentSelector;
     this.#pickResolvedSelector = resolvedSelector;
-    const browser = new ModelBrowser(createModelBrowserSource(this.#deps.settings), {
+    const browser = new ModelBrowser(createModelBrowserSource2(this.#deps.settings), {
       showProvider: true,
       markOverContext: false,
-      emptyText: () => "  No authenticated models available"
+      emptyText: () => "  No authenticated models available for this role"
     });
     browser.setCurrentSelector(resolvedSelector);
     browser.setItems(items);
@@ -1739,7 +1750,7 @@ async function openProfiles(pi, ctx) {
       return new ProfilesDialog(tui, theme, {
         store,
         settings: pi.pi.settings,
-        models: ctx.models,
+        models: createRoleModelCatalog(pi.pi.settings, ctx.modelRegistry),
         pi,
         done: () => done(undefined)
       });

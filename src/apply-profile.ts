@@ -15,7 +15,7 @@ export interface ModelRef {
 }
 
 export interface ApplyModels<M extends ModelRef = ModelRef> {
-	resolve(spec: string): M | undefined;
+	resolve(role: string, spec: string): M | undefined;
 }
 
 export interface ApplySession<M extends ModelRef = ModelRef> {
@@ -66,7 +66,7 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 
 	const unavailable: string[] = [];
 	for (const [role, selector] of Object.entries(profile.models)) {
-		if (selector.length > 0 && !models.resolve(selector)) {
+		if (selector.length > 0 && !models.resolve(role, selector)) {
 			unavailable.push(role);
 		}
 	}
@@ -103,7 +103,7 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 	let warning: string | undefined;
 
 	if (defaultSelector) {
-		const model = models.resolve(defaultSelector);
+		const model = models.resolve("default", defaultSelector);
 		if (model) {
 			const ok = await session.setModel(model);
 			if (ok) {
