@@ -223,6 +223,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	#createInput = new Input();
 	#createError: string | undefined;
 	#createSuggestedName: string | undefined;
+	#createSourceModels: ModelProfile["models"] | undefined;
 
 	#deleteProfileId: string | undefined;
 
@@ -602,9 +603,9 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			case "pick-effort":
 				return "↑/↓ effort · Enter assign · Esc models · Ctrl+C close";
 			case "browse":
-				if (this.#panel === "details") return "Enter pick · Tab profiles · Esc close · Ctrl+C close";
+				if (this.#panel === "details") return "Enter pick · n create · ^n clone · Tab profiles · Esc close · Ctrl+C close";
 				if (!hasProfile) return "Enter create · / search · Esc close · Ctrl+C close";
-				return "Enter apply · n create · e rename · d delete · / search · Tab details · Esc close · Ctrl+C close";
+				return "Enter apply · n create · ^n clone · e rename · d delete · / search · Tab details · Esc/Ctrl+C close";
 		}
 	}
 
@@ -626,9 +627,8 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		const inner = Math.max(1, width - 4);
 		const out: string[] = [];
 		out.push(topBorder(this.#theme, width, "Create Profile"));
-		out.push(
-			row(this.#theme, this.#theme.fg("muted", `Name (Enter for "${this.#createSuggestedName ?? ""}"):`), width),
-		);
+		const label = this.#createSuggestedName ? `Name (Enter for "${this.#createSuggestedName}"):` : "Name:";
+		out.push(row(this.#theme, this.#theme.fg("muted", label), width));
 		for (const line of this.#createInput.render(inner)) out.push(row(this.#theme, line, width));
 		if (this.#createError) out.push(row(this.#theme, this.#theme.fg("error", this.#createError), width));
 		out.push(divider(this.#theme, width));
@@ -788,6 +788,11 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			this.#beginCreate();
 			return;
 		}
+		if (matchesKey(data, "ctrl+n")) {
+			const profile = this.#currentProfile;
+			if (profile) this.#beginCreate(profile);
+			return;
+		}
 		if (data === "e") {
 			this.#beginRename();
 			return;
@@ -857,21 +862,24 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		if (profile) await this.#applyProfile(profile);
 	}
 
-	#beginCreate(): void {
-		this.#createSuggestedName = nextFreeName(this.#deps.store.profiles);
+	#beginCreate(source?: ModelProfile): void {
+		this.#createSourceModels = source?.models;
+		this.#createSuggestedName = source ? undefined : nextFreeName(this.#deps.store.profiles);
 		this.#createError = undefined;
-		this.#createInput.setValue("");
+		this.#createInput.setValue(source?.name ?? "");
 		this.#createInput.focused = true;
 		this.#mode = "create-profile";
 	}
 
 	async #commitCreate(value: string): Promise<void> {
-		const trimmed = value.trim();
-		const name = trimmed.length > 0 ? trimmed : this.#createSuggestedName;
-		if (!name) return;
+		const name = value.trim() || this.#createSuggestedName;
+		if (!name) {
+			this.#createError = "Name must not be empty";
+			return;
+		}
 		const profile = await this.#runAction(
 			"Saving…",
-			() => this.#deps.store.create(snapshotModelRoles(this.#deps.settings), name),
+			() => this.#deps.store.create(this.#createSourceModels ?? snapshotModelRoles(this.#deps.settings), name),
 			error => {
 				this.#createError = error.message;
 			},
@@ -881,6 +889,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#createInput.focused = false;
 		this.#createError = undefined;
 		this.#createSuggestedName = undefined;
+		this.#createSourceModels = undefined;
 		this.#mode = "browse";
 		this.#notice = `Created ${profile.name}`;
 		this.#selectedRole = undefined;
@@ -891,6 +900,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#createInput.focused = false;
 		this.#createError = undefined;
 		this.#createSuggestedName = undefined;
+		this.#createSourceModels = undefined;
 		this.#mode = "browse";
 	}
 

@@ -799,6 +799,7 @@ class ProfilesDialog {
   #createInput = new Input;
   #createError;
   #createSuggestedName;
+  #createSourceModels;
   #deleteProfileId;
   #pickProfileId;
   #pickRole;
@@ -1102,10 +1103,10 @@ class ProfilesDialog {
         return "\u2191/\u2193 effort \xB7 Enter assign \xB7 Esc models \xB7 Ctrl+C close";
       case "browse":
         if (this.#panel === "details")
-          return "Enter pick \xB7 Tab profiles \xB7 Esc close \xB7 Ctrl+C close";
+          return "Enter pick \xB7 n create \xB7 ^n clone \xB7 Tab profiles \xB7 Esc close \xB7 Ctrl+C close";
         if (!hasProfile)
           return "Enter create \xB7 / search \xB7 Esc close \xB7 Ctrl+C close";
-        return "Enter apply \xB7 n create \xB7 e rename \xB7 d delete \xB7 / search \xB7 Tab details \xB7 Esc close \xB7 Ctrl+C close";
+        return "Enter apply \xB7 n create \xB7 ^n clone \xB7 e rename \xB7 d delete \xB7 / search \xB7 Tab details \xB7 Esc/Ctrl+C close";
     }
   }
   #renderRename(width) {
@@ -1127,7 +1128,8 @@ class ProfilesDialog {
     const inner = Math.max(1, width - 4);
     const out = [];
     out.push(topBorder(this.#theme, width, "Create Profile"));
-    out.push(row(this.#theme, this.#theme.fg("muted", `Name (Enter for "${this.#createSuggestedName ?? ""}"):`), width));
+    const label = this.#createSuggestedName ? `Name (Enter for "${this.#createSuggestedName}"):` : "Name:";
+    out.push(row(this.#theme, this.#theme.fg("muted", label), width));
     for (const line of this.#createInput.render(inner))
       out.push(row(this.#theme, line, width));
     if (this.#createError)
@@ -1273,6 +1275,12 @@ class ProfilesDialog {
       this.#beginCreate();
       return;
     }
+    if (matchesKey2(data, "ctrl+n")) {
+      const profile = this.#currentProfile;
+      if (profile)
+        this.#beginCreate(profile);
+      return;
+    }
     if (data === "e") {
       this.#beginRename();
       return;
@@ -1339,19 +1347,21 @@ class ProfilesDialog {
     if (profile)
       await this.#applyProfile(profile);
   }
-  #beginCreate() {
-    this.#createSuggestedName = nextFreeName(this.#deps.store.profiles);
+  #beginCreate(source) {
+    this.#createSourceModels = source?.models;
+    this.#createSuggestedName = source ? undefined : nextFreeName(this.#deps.store.profiles);
     this.#createError = undefined;
-    this.#createInput.setValue("");
+    this.#createInput.setValue(source?.name ?? "");
     this.#createInput.focused = true;
     this.#mode = "create-profile";
   }
   async#commitCreate(value) {
-    const trimmed = value.trim();
-    const name = trimmed.length > 0 ? trimmed : this.#createSuggestedName;
-    if (!name)
+    const name = value.trim() || this.#createSuggestedName;
+    if (!name) {
+      this.#createError = "Name must not be empty";
       return;
-    const profile = await this.#runAction("Saving\u2026", () => this.#deps.store.create(snapshotModelRoles(this.#deps.settings), name), (error) => {
+    }
+    const profile = await this.#runAction("Saving\u2026", () => this.#deps.store.create(this.#createSourceModels ?? snapshotModelRoles(this.#deps.settings), name), (error) => {
       this.#createError = error.message;
     });
     if (!profile)
@@ -1360,6 +1370,7 @@ class ProfilesDialog {
     this.#createInput.focused = false;
     this.#createError = undefined;
     this.#createSuggestedName = undefined;
+    this.#createSourceModels = undefined;
     this.#mode = "browse";
     this.#notice = `Created ${profile.name}`;
     this.#selectedRole = undefined;
@@ -1369,6 +1380,7 @@ class ProfilesDialog {
     this.#createInput.focused = false;
     this.#createError = undefined;
     this.#createSuggestedName = undefined;
+    this.#createSourceModels = undefined;
     this.#mode = "browse";
   }
   async#applyProfile(profile) {

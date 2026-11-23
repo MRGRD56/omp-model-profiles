@@ -10,7 +10,7 @@ An [Oh My Pi](https://github.com/can1357/oh-my-pi) extension for saving and swit
 - Apply a complete profile in one action.
 - Edit individual role assignments with OMP's model browser.
 - Pick models OMP accepts for the role, including image, speech, and dictation models, and any model kind a future OMP release adds.
-- Rename, search, and delete profiles.
+- Rename, duplicate, search, and delete profiles.
 - Support built-in and custom OMP roles without maintaining a fixed role list.
 - Respect OMP's global or project model-role storage mode.
 - Detect concurrent profile-file changes instead of overwriting them.
@@ -67,12 +67,15 @@ Opening the manager clears the screen before reading profiles. If loading takes 
 | `Enter` | Apply a profile or choose a model |
 | `Tab` or `←` / `→` | Switch between profiles and role details |
 | `n` | Create a profile from the current assignments |
+| `Ctrl+N` | Duplicate the selected profile with the same model assignments |
 | `e` | Rename the selected profile |
 | `d` | Delete the selected profile |
 | `/` | Search profiles |
 | `Delete` | Set the selected role to Auto while choosing a model |
 | `Esc` | Go back or close the interface |
 | `Ctrl+C` | Close Model Profiles from any panel or nested screen |
+
+`Ctrl+N` opens the same creation form with the original name filled in. Edit it to a unique name before saving. The new profile copies the selected profile’s assignments without changing the active OMP settings.
 
 To change the shortcut, add this setting to the active OMP `config.yml`:
 
