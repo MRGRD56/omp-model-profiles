@@ -101,6 +101,7 @@ function fakeModels() {
 			(role === "image" ? image : chat).find(
 				model => spec === `${model.provider}/${model.id}` || spec.startsWith(`${model.provider}/${model.id}:`),
 			),
+		previewAuto: () => new Map<string, TestModel>(),
 	};
 }
 
@@ -619,14 +620,26 @@ describe("ProfilesDialog", () => {
 		const dialog = new ProfilesDialog(tui, theme, {
 			store,
 			settings,
-			models: fakeModels(),
+			models: { ...fakeModels(), previewAuto: () => new Map([["smol", fakeModel("provider-b", "model-1")]]) },
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
 		});
 
 		await dialog.processInput("\t");
-		const before = dialog.render(120).join("\n");
-		expect(before).toMatch(/provider-b\/model-1:hi[^\n]*\n[^\n]*-> provider-a\/model-1:high[^\n]*\n[^\n]*-> provider-a\/model-2/);
+		for (const width of [40, 68, 120]) {
+			const lines = dialog.render(width);
+			const primary = lines.findIndex(line => line.includes("DEFAULT"));
+			const primaryColumn = lines[primary]?.indexOf("provider-b/") ?? -1;
+			expect(primaryColumn).toBeGreaterThan(0);
+			for (const [offset, selector] of [[1, "-> provider-a/model-1"], [2, "-> provider-a/model-2"]] as const) {
+				const line = lines[primary + offset];
+				const arrow = line.indexOf("-> provider-a/");
+				expect(arrow).toBeGreaterThan(0);
+				expect(visibleWidth(line.slice(0, arrow))).toBe(visibleWidth(lines[primary].slice(0, primaryColumn)) - 1);
+				if (width > 40) expect(line).toContain(selector);
+			}
+			expect(lines.find(line => line.includes("SMOL"))).toContain(width > 40 ? "auto -> provider-b/" : "auto ->");
+		}
 		await dialog.processInput("t");
 		const effort = dialog.render(120).join("\n");
 		expect(effort).toContain("Deep reasoning");

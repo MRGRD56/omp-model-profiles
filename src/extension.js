@@ -148,11 +148,353 @@ class LoadingProfilesDialog {
 // src/model-catalog.ts
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
+
+// src/apply-profile.ts
+import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+
+// node_modules/@oh-my-pi/pi-tui/src/overlays/model-selector.ts
+import { ThinkingLevel as ThinkingLevel2 } from "@oh-my-pi/pi-agent-core";
+
+// node_modules/@oh-my-pi/pi-tui/src/thinking.ts
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+var CLI_THINKING_LEVELS = ["off", ...THINKING_EFFORTS, "auto"];
+var THINKING_LEVEL_METADATA = {
+  [ThinkingLevel.Inherit]: {
+    value: ThinkingLevel.Inherit,
+    label: "inherit",
+    description: "Inherit session default"
+  },
+  [ThinkingLevel.Off]: { value: ThinkingLevel.Off, label: "off", description: "No reasoning" },
+  [ThinkingLevel.Minimal]: {
+    value: ThinkingLevel.Minimal,
+    label: "min",
+    description: "Very brief reasoning (~1k tokens)"
+  },
+  [ThinkingLevel.Low]: { value: ThinkingLevel.Low, label: "low", description: "Light reasoning (~2k tokens)" },
+  [ThinkingLevel.Medium]: {
+    value: ThinkingLevel.Medium,
+    label: "medium",
+    description: "Moderate reasoning (~8k tokens)"
+  },
+  [ThinkingLevel.High]: { value: ThinkingLevel.High, label: "high", description: "Deep reasoning (~16k tokens)" },
+  [ThinkingLevel.XHigh]: {
+    value: ThinkingLevel.XHigh,
+    label: "xhigh",
+    description: "Extended reasoning (~32k tokens)"
+  },
+  [ThinkingLevel.Max]: {
+    value: ThinkingLevel.Max,
+    label: "max",
+    description: "Maximum reasoning the model supports"
+  }
+};
+var EFFORT_BY_SELECTOR = {
+  [Effort.Minimal]: Effort.Minimal,
+  [Effort.Low]: Effort.Low,
+  [Effort.Medium]: Effort.Medium,
+  [Effort.High]: Effort.High,
+  [Effort.XHigh]: Effort.XHigh,
+  [Effort.Max]: Effort.Max
+};
+var THINKING_LEVEL_BY_SELECTOR = {
+  [ThinkingLevel.Inherit]: ThinkingLevel.Inherit,
+  [ThinkingLevel.Off]: ThinkingLevel.Off,
+  [ThinkingLevel.Minimal]: ThinkingLevel.Minimal,
+  [ThinkingLevel.Low]: ThinkingLevel.Low,
+  [ThinkingLevel.Medium]: ThinkingLevel.Medium,
+  [ThinkingLevel.High]: ThinkingLevel.High,
+  [ThinkingLevel.XHigh]: ThinkingLevel.XHigh,
+  [ThinkingLevel.Max]: ThinkingLevel.Max
+};
+function getOwnSelector(selectors, value) {
+  if (value === undefined || value === null)
+    return;
+  if (Object.hasOwn(selectors, value))
+    return selectors[value];
+  if (value.length < 2)
+    return;
+  const matches = Object.keys(selectors).filter((selector) => selector.startsWith(value));
+  return matches.length === 1 ? selectors[matches[0]] : undefined;
+}
+function parseThinkingLevel(value) {
+  return getOwnSelector(THINKING_LEVEL_BY_SELECTOR, value);
+}
+function getThinkingLevelMetadata(level) {
+  return THINKING_LEVEL_METADATA[level];
+}
+var AUTO_THINKING = "auto";
+
+// node_modules/@oh-my-pi/pi-tui/src/overlays/model-selector.ts
+function parseThinkingSuffix(value, options) {
+  const level = parseThinkingLevel(value);
+  if (level === ThinkingLevel2.Max)
+    return options?.allowMaxSuffix === true ? level : undefined;
+  if (level !== undefined)
+    return level;
+  if (options?.allowAutoAlias === true && value === AUTO_THINKING)
+    return AUTO_THINKING;
+  return;
+}
+function splitThinkingSuffix(pattern, minColonIndex = -1, options) {
+  const colonIdx = pattern.lastIndexOf(":");
+  if (colonIdx <= minColonIndex)
+    return { base: pattern };
+  const level = parseThinkingSuffix(pattern.slice(colonIdx + 1), options);
+  return level ? { base: pattern.slice(0, colonIdx), level } : { base: pattern };
+}
+function parseModelString(modelStr, options) {
+  const slashIdx = modelStr.indexOf("/");
+  if (slashIdx <= 0)
+    return;
+  const id = modelStr.slice(slashIdx + 1);
+  const provider = modelStr.slice(0, slashIdx);
+  const strict = splitThinkingSuffix(id);
+  if (strict.level)
+    return { provider, id: strict.base, thinkingLevel: strict.level };
+  const maxAlias = splitThinkingSuffix(id, -1, options);
+  if (maxAlias.level) {
+    return options?.isLiteralModelId?.(provider, id) === true ? { provider, id } : { provider, id: maxAlias.base, thinkingLevel: maxAlias.level };
+  }
+  return { provider, id };
+}
+var UPSTREAM_ROUTING_SLUG = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
+function splitUpstreamRouting(pattern) {
+  const at = pattern.lastIndexOf("@");
+  if (at <= 0)
+    return;
+  const rest = pattern.slice(at + 1);
+  const colon = rest.indexOf(":");
+  const upstream = colon === -1 ? rest : rest.slice(0, colon);
+  if (!UPSTREAM_ROUTING_SLUG.test(upstream))
+    return;
+  const trailing = colon === -1 ? "" : rest.slice(colon);
+  return { base: pattern.slice(0, at) + trailing, upstream };
+}
+
+// src/roles.ts
+import { getKnownRoleIds, getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+function orderedRoleIds(settings, profileModels, profileFallbackChains) {
+  const ids = getKnownRoleIds(settings);
+  const seen = new Set(ids);
+  for (const role of [...Object.keys(profileModels), ...Object.keys(profileFallbackChains ?? {})]) {
+    if (!seen.has(role)) {
+      seen.add(role);
+      ids.push(role);
+    }
+  }
+  return ids;
+}
+function roleDisplayName(role, settings) {
+  return getRoleInfo(role, settings).name;
+}
+function roleTag(role, settings) {
+  return getRoleInfo(role, settings).tag;
+}
+function snapshotModelRoles(settings) {
+  const entries = Object.entries(settings.getModelRoles()).filter((entry) => entry[1] !== undefined);
+  return Object.fromEntries(entries);
+}
+
+// src/apply-profile.ts
+function snapshotLayerModelRoles(settings, storage) {
+  const layer = storage === "global" ? settings.getGlobalSettings() : settings.getProjectSettings();
+  const raw = layer.modelRoles;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    return {};
+  const entries = [];
+  for (const [role, selector] of Object.entries(raw)) {
+    if (typeof selector === "string" && selector.length > 0)
+      entries.push([role, selector]);
+  }
+  return Object.fromEntries(entries);
+}
+var RETRY_FALLBACK_CHAINS_ID = "retry.fallbackChains";
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function retryFallbackChainsSetting() {
+  const setting = lookup(RETRY_FALLBACK_CHAINS_ID);
+  if (!setting)
+    throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not registered`);
+  if (setting.type !== "record")
+    throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not a record`);
+  return setting;
+}
+function rawGlobalFallbackChains(settings, setting) {
+  let raw = settings.getGlobalSettings();
+  for (const segment of setting.segments) {
+    if (!isRecord(raw))
+      return {};
+    raw = raw[segment];
+  }
+  return isRecord(raw) ? raw : {};
+}
+function roleFallbackChains(chains) {
+  return Object.fromEntries(Object.entries(chains).filter(([key]) => !key.includes("/")));
+}
+function fallbackChainsEqual(left, right) {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length)
+    return false;
+  for (let i = 0;i < leftKeys.length; i++) {
+    if (leftKeys[i] !== rightKeys[i])
+      return false;
+    const leftChain = left[leftKeys[i]];
+    const rightChain = right[rightKeys[i]];
+    if (!Array.isArray(leftChain) || !Array.isArray(rightChain) || leftChain.length !== rightChain.length) {
+      return false;
+    }
+    if (!leftChain.every((selector, j) => selector === rightChain[j]))
+      return false;
+  }
+  return true;
+}
+function snapshotRoleFallbackChains(settings) {
+  const raw = rawGlobalFallbackChains(settings, retryFallbackChainsSetting());
+  const entries = [];
+  for (const [role, chain] of Object.entries(raw)) {
+    if (role.length > 0 && !role.includes("/") && Array.isArray(chain) && chain.every((selector) => typeof selector === "string" && selector.length > 0)) {
+      entries.push([role, chain]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+function prepareRoleFallbackChains(settings, profileChains) {
+  const setting = retryFallbackChainsSetting();
+  const current = rawGlobalFallbackChains(settings, setting);
+  const currentRoles = roleFallbackChains(current);
+  const nextRoles = roleFallbackChains(profileChains);
+  if (fallbackChainsEqual(currentRoles, nextRoles))
+    return;
+  const unrelated = Object.entries(current).filter(([key]) => key.includes("/"));
+  return { setting, merged: Object.fromEntries([...unrelated, ...Object.entries(nextRoles)]) };
+}
+async function applyProfile(profile, settings, models, session) {
+  const storage = cfgModelRoleStorage.get(settings);
+  const unavailable = new Set;
+  for (const [role, selector] of Object.entries(profile.models)) {
+    if (selector.length > 0 && !models.resolve(role, selector))
+      unavailable.add(role);
+  }
+  if (profile.fallbackChains !== undefined) {
+    for (const [role, chain] of Object.entries(profile.fallbackChains)) {
+      if (role.includes("/"))
+        continue;
+      for (const selector of chain) {
+        const candidate = selector.trim();
+        if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
+          unavailable.add(role);
+        }
+      }
+    }
+  }
+  if (unavailable.size > 0) {
+    return { storage, ok: false, unavailableRoles: [...unavailable], switchedDefault: false };
+  }
+  const roles = new Set(Object.keys(snapshotLayerModelRoles(settings, storage)));
+  for (const role of orderedRoleIds(settings, profile.models))
+    roles.add(role);
+  const fallbackUpdate = profile.fallbackChains === undefined ? undefined : prepareRoleFallbackChains(settings, profile.fallbackChains);
+  if (fallbackUpdate)
+    fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
+  if (storage === "global") {
+    for (const role of roles) {
+      settings.setModelRole(role, Object.hasOwn(profile.models, role) ? profile.models[role] : undefined);
+    }
+  } else {
+    for (const role of roles) {
+      const value = Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
+      if (value !== undefined && value.length > 0) {
+        settings.setProjectModelRole(role, value);
+      } else {
+        settings.clearProjectModelRole(role);
+      }
+    }
+  }
+  await settings.flush();
+  const defaultSelector = settings.getModelRole("default");
+  let switchedDefault = false;
+  let defaultModel;
+  let warning;
+  if (defaultSelector) {
+    const model = models.resolve("default", defaultSelector);
+    if (model) {
+      const ok = await session.setModel(model);
+      if (ok) {
+        switchedDefault = true;
+        defaultModel = `${model.provider}/${model.id}`;
+        const level = parseModelString(defaultSelector, {
+          allowMaxSuffix: true,
+          allowAutoAlias: true,
+          isLiteralModelId: (provider, id) => provider === model.provider && id === model.id
+        })?.thinkingLevel;
+        if (level !== undefined && level !== AUTO_THINKING) {
+          session.setThinkingLevel(level);
+        }
+      } else {
+        warning = "Profile saved, but the session model could not be switched";
+      }
+    } else {
+      warning = "Profile saved, but the default model could not be resolved; session model not switched";
+    }
+  }
+  return { storage, ok: true, unavailableRoles: [], switchedDefault, defaultModel, warning };
+}
+function isProfileActive(profile, target, targetFallbackChains) {
+  const profileKeys = Object.keys(profile.models);
+  const targetKeys = Object.keys(target);
+  if (profileKeys.length !== targetKeys.length)
+    return false;
+  for (const key of profileKeys) {
+    if (!Object.hasOwn(target, key) || profile.models[key] !== target[key])
+      return false;
+  }
+  if (profile.fallbackChains !== undefined && !fallbackChainsEqual(profile.fallbackChains, targetFallbackChains)) {
+    return false;
+  }
+  return true;
+}
+
+// src/model-catalog.ts
 function createRoleModelCatalog(settings, registry) {
   const source = createModelBrowserSource(settings);
   return {
     list: (role) => roleCandidatePool(role, settings, registry),
-    resolve: (role, selector) => source.resolveRoleValue(selector, roleCandidatePool(role, settings, registry)).model
+    resolve: (role, selector) => source.resolveRoleValue(selector, roleCandidatePool(role, settings, registry)).model,
+    previewAuto: (roles, assignments) => {
+      const project = source.modelRoleStorage === "project";
+      const other = snapshotLayerModelRoles(settings, project ? "global" : "project");
+      const roleLookup = {
+        getModelRole(role) {
+          const assigned = Object.hasOwn(assignments, role) ? assignments[role] : undefined;
+          const inherited = Object.hasOwn(other, role) ? other[role] : undefined;
+          return project ? assigned ?? inherited : inherited ?? assigned;
+        }
+      };
+      const available = registry.getAvailable("all");
+      const pools = new Map;
+      const previews = new Map;
+      for (const role of roles) {
+        if (Object.hasOwn(assignments, role))
+          continue;
+        const { accepts } = source.getRoleInfo(role);
+        let pool = pools.get(accepts);
+        if (!pool) {
+          pool = available.filter(accepts);
+          pools.set(accepts, pool);
+        }
+        const selector = roleLookup.getModelRole(role) ?? `pi/${role}`;
+        const { model } = source.resolveRoleValue(selector, pool, roleLookup);
+        if (model)
+          previews.set(role, model);
+      }
+      return previews;
+    }
   };
 }
 
@@ -496,130 +838,7 @@ import {
   truncateToWidth as truncateToWidth2,
   visibleWidth as visibleWidth2
 } from "@oh-my-pi/pi-tui";
-
-// node_modules/@oh-my-pi/pi-tui/src/overlays/model-selector.ts
-import { ThinkingLevel as ThinkingLevel2 } from "@oh-my-pi/pi-agent-core";
-
-// node_modules/@oh-my-pi/pi-tui/src/thinking.ts
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-var CLI_THINKING_LEVELS = ["off", ...THINKING_EFFORTS, "auto"];
-var THINKING_LEVEL_METADATA = {
-  [ThinkingLevel.Inherit]: {
-    value: ThinkingLevel.Inherit,
-    label: "inherit",
-    description: "Inherit session default"
-  },
-  [ThinkingLevel.Off]: { value: ThinkingLevel.Off, label: "off", description: "No reasoning" },
-  [ThinkingLevel.Minimal]: {
-    value: ThinkingLevel.Minimal,
-    label: "min",
-    description: "Very brief reasoning (~1k tokens)"
-  },
-  [ThinkingLevel.Low]: { value: ThinkingLevel.Low, label: "low", description: "Light reasoning (~2k tokens)" },
-  [ThinkingLevel.Medium]: {
-    value: ThinkingLevel.Medium,
-    label: "medium",
-    description: "Moderate reasoning (~8k tokens)"
-  },
-  [ThinkingLevel.High]: { value: ThinkingLevel.High, label: "high", description: "Deep reasoning (~16k tokens)" },
-  [ThinkingLevel.XHigh]: {
-    value: ThinkingLevel.XHigh,
-    label: "xhigh",
-    description: "Extended reasoning (~32k tokens)"
-  },
-  [ThinkingLevel.Max]: {
-    value: ThinkingLevel.Max,
-    label: "max",
-    description: "Maximum reasoning the model supports"
-  }
-};
-var EFFORT_BY_SELECTOR = {
-  [Effort.Minimal]: Effort.Minimal,
-  [Effort.Low]: Effort.Low,
-  [Effort.Medium]: Effort.Medium,
-  [Effort.High]: Effort.High,
-  [Effort.XHigh]: Effort.XHigh,
-  [Effort.Max]: Effort.Max
-};
-var THINKING_LEVEL_BY_SELECTOR = {
-  [ThinkingLevel.Inherit]: ThinkingLevel.Inherit,
-  [ThinkingLevel.Off]: ThinkingLevel.Off,
-  [ThinkingLevel.Minimal]: ThinkingLevel.Minimal,
-  [ThinkingLevel.Low]: ThinkingLevel.Low,
-  [ThinkingLevel.Medium]: ThinkingLevel.Medium,
-  [ThinkingLevel.High]: ThinkingLevel.High,
-  [ThinkingLevel.XHigh]: ThinkingLevel.XHigh,
-  [ThinkingLevel.Max]: ThinkingLevel.Max
-};
-function getOwnSelector(selectors, value) {
-  if (value === undefined || value === null)
-    return;
-  if (Object.hasOwn(selectors, value))
-    return selectors[value];
-  if (value.length < 2)
-    return;
-  const matches = Object.keys(selectors).filter((selector) => selector.startsWith(value));
-  return matches.length === 1 ? selectors[matches[0]] : undefined;
-}
-function parseThinkingLevel(value) {
-  return getOwnSelector(THINKING_LEVEL_BY_SELECTOR, value);
-}
-function getThinkingLevelMetadata(level) {
-  return THINKING_LEVEL_METADATA[level];
-}
-var AUTO_THINKING = "auto";
-
-// node_modules/@oh-my-pi/pi-tui/src/overlays/model-selector.ts
-function parseThinkingSuffix(value, options) {
-  const level = parseThinkingLevel(value);
-  if (level === ThinkingLevel2.Max)
-    return options?.allowMaxSuffix === true ? level : undefined;
-  if (level !== undefined)
-    return level;
-  if (options?.allowAutoAlias === true && value === AUTO_THINKING)
-    return AUTO_THINKING;
-  return;
-}
-function splitThinkingSuffix(pattern, minColonIndex = -1, options) {
-  const colonIdx = pattern.lastIndexOf(":");
-  if (colonIdx <= minColonIndex)
-    return { base: pattern };
-  const level = parseThinkingSuffix(pattern.slice(colonIdx + 1), options);
-  return level ? { base: pattern.slice(0, colonIdx), level } : { base: pattern };
-}
-function parseModelString(modelStr, options) {
-  const slashIdx = modelStr.indexOf("/");
-  if (slashIdx <= 0)
-    return;
-  const id = modelStr.slice(slashIdx + 1);
-  const provider = modelStr.slice(0, slashIdx);
-  const strict = splitThinkingSuffix(id);
-  if (strict.level)
-    return { provider, id: strict.base, thinkingLevel: strict.level };
-  const maxAlias = splitThinkingSuffix(id, -1, options);
-  if (maxAlias.level) {
-    return options?.isLiteralModelId?.(provider, id) === true ? { provider, id } : { provider, id: maxAlias.base, thinkingLevel: maxAlias.level };
-  }
-  return { provider, id };
-}
-var UPSTREAM_ROUTING_SLUG = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
-function splitUpstreamRouting(pattern) {
-  const at = pattern.lastIndexOf("@");
-  if (at <= 0)
-    return;
-  const rest = pattern.slice(at + 1);
-  const colon = rest.indexOf(":");
-  const upstream = colon === -1 ? rest : rest.slice(0, colon);
-  if (!UPSTREAM_ROUTING_SLUG.test(upstream))
-    return;
-  const trailing = colon === -1 ? "" : rest.slice(colon);
-  return { base: pattern.slice(0, at) + trailing, upstream };
-}
-
-// src/profiles-dialog.ts
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import {
   buildBrowserItems,
   ModelBrowser,
@@ -628,197 +847,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent";
 import { cfgModelRoleStorage as cfgModelRoleStorage2 } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { createModelBrowserSource as createModelBrowserSource2 } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
-
-// src/apply-profile.ts
-import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
-import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
-
-// src/roles.ts
-import { getKnownRoleIds, getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
-function orderedRoleIds(settings, profileModels, profileFallbackChains) {
-  const ids = getKnownRoleIds(settings);
-  const seen = new Set(ids);
-  for (const role of [...Object.keys(profileModels), ...Object.keys(profileFallbackChains ?? {})]) {
-    if (!seen.has(role)) {
-      seen.add(role);
-      ids.push(role);
-    }
-  }
-  return ids;
-}
-function roleDisplayName(role, settings) {
-  return getRoleInfo(role, settings).name;
-}
-function roleTag(role, settings) {
-  return getRoleInfo(role, settings).tag;
-}
-function snapshotModelRoles(settings) {
-  const entries = Object.entries(settings.getModelRoles()).filter((entry) => entry[1] !== undefined);
-  return Object.fromEntries(entries);
-}
-
-// src/apply-profile.ts
-function snapshotLayerModelRoles(settings, storage) {
-  const layer = storage === "global" ? settings.getGlobalSettings() : settings.getProjectSettings();
-  const raw = layer.modelRoles;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
-    return {};
-  const entries = [];
-  for (const [role, selector] of Object.entries(raw)) {
-    if (typeof selector === "string" && selector.length > 0)
-      entries.push([role, selector]);
-  }
-  return Object.fromEntries(entries);
-}
-var RETRY_FALLBACK_CHAINS_ID = "retry.fallbackChains";
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function retryFallbackChainsSetting() {
-  const setting = lookup(RETRY_FALLBACK_CHAINS_ID);
-  if (!setting)
-    throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not registered`);
-  if (setting.type !== "record")
-    throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not a record`);
-  return setting;
-}
-function rawGlobalFallbackChains(settings, setting) {
-  let raw = settings.getGlobalSettings();
-  for (const segment of setting.segments) {
-    if (!isRecord(raw))
-      return {};
-    raw = raw[segment];
-  }
-  return isRecord(raw) ? raw : {};
-}
-function roleFallbackChains(chains) {
-  return Object.fromEntries(Object.entries(chains).filter(([key]) => !key.includes("/")));
-}
-function fallbackChainsEqual(left, right) {
-  const leftKeys = Object.keys(left);
-  const rightKeys = Object.keys(right);
-  if (leftKeys.length !== rightKeys.length)
-    return false;
-  for (let i = 0;i < leftKeys.length; i++) {
-    if (leftKeys[i] !== rightKeys[i])
-      return false;
-    const leftChain = left[leftKeys[i]];
-    const rightChain = right[rightKeys[i]];
-    if (!Array.isArray(leftChain) || !Array.isArray(rightChain) || leftChain.length !== rightChain.length) {
-      return false;
-    }
-    if (!leftChain.every((selector, j) => selector === rightChain[j]))
-      return false;
-  }
-  return true;
-}
-function snapshotRoleFallbackChains(settings) {
-  const raw = rawGlobalFallbackChains(settings, retryFallbackChainsSetting());
-  const entries = [];
-  for (const [role, chain] of Object.entries(raw)) {
-    if (role.length > 0 && !role.includes("/") && Array.isArray(chain) && chain.every((selector) => typeof selector === "string" && selector.length > 0)) {
-      entries.push([role, chain]);
-    }
-  }
-  return Object.fromEntries(entries);
-}
-function prepareRoleFallbackChains(settings, profileChains) {
-  const setting = retryFallbackChainsSetting();
-  const current = rawGlobalFallbackChains(settings, setting);
-  const currentRoles = roleFallbackChains(current);
-  const nextRoles = roleFallbackChains(profileChains);
-  if (fallbackChainsEqual(currentRoles, nextRoles))
-    return;
-  const unrelated = Object.entries(current).filter(([key]) => key.includes("/"));
-  return { setting, merged: Object.fromEntries([...unrelated, ...Object.entries(nextRoles)]) };
-}
-async function applyProfile(profile, settings, models, session) {
-  const storage = cfgModelRoleStorage.get(settings);
-  const unavailable = new Set;
-  for (const [role, selector] of Object.entries(profile.models)) {
-    if (selector.length > 0 && !models.resolve(role, selector))
-      unavailable.add(role);
-  }
-  if (profile.fallbackChains !== undefined) {
-    for (const [role, chain] of Object.entries(profile.fallbackChains)) {
-      if (role.includes("/"))
-        continue;
-      for (const selector of chain) {
-        const candidate = selector.trim();
-        if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
-          unavailable.add(role);
-        }
-      }
-    }
-  }
-  if (unavailable.size > 0) {
-    return { storage, ok: false, unavailableRoles: [...unavailable], switchedDefault: false };
-  }
-  const roles = new Set(Object.keys(snapshotLayerModelRoles(settings, storage)));
-  for (const role of orderedRoleIds(settings, profile.models))
-    roles.add(role);
-  const fallbackUpdate = profile.fallbackChains === undefined ? undefined : prepareRoleFallbackChains(settings, profile.fallbackChains);
-  if (fallbackUpdate)
-    fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
-  if (storage === "global") {
-    for (const role of roles) {
-      settings.setModelRole(role, Object.hasOwn(profile.models, role) ? profile.models[role] : undefined);
-    }
-  } else {
-    for (const role of roles) {
-      const value = Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
-      if (value !== undefined && value.length > 0) {
-        settings.setProjectModelRole(role, value);
-      } else {
-        settings.clearProjectModelRole(role);
-      }
-    }
-  }
-  await settings.flush();
-  const defaultSelector = settings.getModelRole("default");
-  let switchedDefault = false;
-  let defaultModel;
-  let warning;
-  if (defaultSelector) {
-    const model = models.resolve("default", defaultSelector);
-    if (model) {
-      const ok = await session.setModel(model);
-      if (ok) {
-        switchedDefault = true;
-        defaultModel = `${model.provider}/${model.id}`;
-        const level = parseModelString(defaultSelector, {
-          allowMaxSuffix: true,
-          allowAutoAlias: true,
-          isLiteralModelId: (provider, id) => provider === model.provider && id === model.id
-        })?.thinkingLevel;
-        if (level !== undefined && level !== AUTO_THINKING) {
-          session.setThinkingLevel(level);
-        }
-      } else {
-        warning = "Profile saved, but the session model could not be switched";
-      }
-    } else {
-      warning = "Profile saved, but the default model could not be resolved; session model not switched";
-    }
-  }
-  return { storage, ok: true, unavailableRoles: [], switchedDefault, defaultModel, warning };
-}
-function isProfileActive(profile, target, targetFallbackChains) {
-  const profileKeys = Object.keys(profile.models);
-  const targetKeys = Object.keys(target);
-  if (profileKeys.length !== targetKeys.length)
-    return false;
-  for (const key of profileKeys) {
-    if (!Object.hasOwn(target, key) || profile.models[key] !== target[key])
-      return false;
-  }
-  if (profile.fallbackChains !== undefined && !fallbackChainsEqual(profile.fallbackChains, targetFallbackChains)) {
-    return false;
-  }
-  return true;
-}
-
-// src/profiles-dialog.ts
 var WIDE_MIN_COLUMNS = 72;
 var DEFAULT_EFFORT_VALUE = "__default_effort__";
 var OFF_EFFORT_VALUE = "__off_effort__";
@@ -1967,25 +1995,49 @@ class ProfilesDialog {
     const profile = this.#currentProfile;
     const rows = [];
     const items = [];
-    const fallbackMarker = this.#theme.getSymbolPreset() === "ascii" ? "->" : "\u21B3";
-    for (const role of this.#currentRoles) {
+    const roles = this.#currentRoles;
+    const autoModels = profile ? this.#deps.models.previewAuto(roles, profile.models) : undefined;
+    const ascii = this.#theme.getSymbolPreset() === "ascii";
+    const fallbackMarker = ascii ? "->" : "\u21B3";
+    for (const role of roles) {
+      const selector = profile && Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
+      const auto = autoModels?.get(role);
       const roleRow = { kind: "role", role };
       rows.push(roleRow);
       items.push({
         value: String(items.length),
-        label: roleTag(role, this.#deps.settings) ?? role,
-        description: this.#roleDescription(profile, role)
+        label: sanitizeText(roleTag(role, this.#deps.settings) ?? role).replace(/\s+/g, " ").trim(),
+        description: selector ? sanitizeText(selector).replace(/\s+/g, " ").trim() : auto ? `auto ${ascii ? "->" : "\u2192"} ${auto.provider}/${auto.id}` : "Auto"
       });
-      for (const [index, selector] of (profile?.fallbackChains?.[role] ?? []).entries()) {
+      const chain = profile?.fallbackChains;
+      if (!chain || !Object.hasOwn(chain, role))
+        continue;
+      for (const [index, fallback] of chain[role].entries()) {
         rows.push({ kind: "fallback", role, index });
         items.push({
           value: String(items.length),
-          label: `  ${fallbackMarker} ${selector}`
+          label: "",
+          description: `${fallbackMarker} ${sanitizeText(fallback).replace(/\s+/g, " ").trim()}`
         });
       }
     }
     this.#detailRows = rows;
-    const list = new SelectList(items, Math.max(1, this.#tui.terminal.rows), this.#panel === "details" ? this.#focusedSelectListTheme : this.#unfocusedSelectListTheme, { overflowSearch: false });
+    const list = new SelectList(items, Math.max(1, this.#tui.terminal.rows), this.#panel === "details" ? this.#focusedSelectListTheme : this.#unfocusedSelectListTheme, {
+      overflowSearch: false,
+      measureItem: () => 1,
+      renderItem: ({ item, index, width, selected, hovered, theme }) => {
+        const cursor = theme.symbols.cursor;
+        const cursorWidth = visibleWidth2(cursor) + 1;
+        const prefix = selected ? `${cursor} ` : padding2(cursorWidth);
+        const available = Math.max(0, width - cursorWidth);
+        const modelColumn = Math.min(32, Math.floor(available / 2));
+        const fallback = rows[index]?.kind === "fallback";
+        const label = fallback ? padding2(Math.max(0, modelColumn - 1)) : fit2(item.label, Math.max(0, modelColumn - 2)) + padding2(Math.min(modelColumn, 2));
+        const model = truncateToWidth2(item.description ?? "", available - visibleWidth2(label));
+        const line = selected ? theme.selectedText(prefix + label + model) : prefix + label + theme.description(model);
+        return [hovered && theme.hovered ? theme.hovered(line) : line];
+      }
+    });
     if (items.length > 0)
       list.setSelectedIndex(clamp(this.#detailRowIndex(), 0, items.length - 1));
     list.onSelectionChange = (item) => {
@@ -2000,10 +2052,6 @@ class ProfilesDialog {
         this.#openPickModel(row2.role);
     };
     this.#detailList = list;
-  }
-  #roleDescription(profile, role) {
-    const selector = profile?.models[role];
-    return selector ?? "Auto";
   }
   #runAction(label, action, onError) {
     this.#busy = true;

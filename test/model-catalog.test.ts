@@ -53,4 +53,29 @@ describe("role model catalog", () => {
 		expect(models.resolve("default", "openai/gpt-image-1")).toBeUndefined();
 		expect(models.resolve("image", "anthropic/claude")).toBeUndefined();
 	});
+
+	test("previews Auto with the profile's role assignments instead of the current profile", () => {
+		const global = model("openai", "gpt-global");
+		const preferredImage = model("openai", "gpt-image-2", "image");
+		const settings = testSettings({ global: { default: "openai/gpt-global", smol: "openai/gpt-global" } });
+		const models = createRoleModelCatalog(settings, registry([global, preferredImage, ...hostModels]));
+		const preview = models.previewAuto(["default", "smol", "image", "custom"], { default: "anthropic/claude" });
+
+		expect(preview.has("default")).toBe(false);
+		expect(preview.get("smol")).toBe(chat);
+		expect(preview.get("image")).toBe(preferredImage);
+		expect(preview.has("custom")).toBe(false);
+		expect(settings.getModelRole("smol")).toBe("openai/gpt-global");
+	});
+
+	test("Auto for a cleared project assignment sees the persisted global role", () => {
+		const settings = testSettings({
+			modelRoleStorage: "project",
+			global: { image: "openai/gpt-image-1" },
+			project: { image: "retired/image" },
+		});
+		const models = createRoleModelCatalog(settings, registry(hostModels));
+		expect(models.previewAuto(["image"], {}).get("image")).toBe(image);
+		expect(settings.getModelRole("image")).toBe("retired/image");
+	});
 });

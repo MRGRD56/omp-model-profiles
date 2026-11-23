@@ -14,6 +14,7 @@ import {
 	type ThemeColor,
 	type TUI,
 } from "@oh-my-pi/pi-tui";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { parseModelString, splitUpstreamRouting } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import {
@@ -1423,20 +1424,32 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		const profile = this.#currentProfile;
 		const rows: DetailRow[] = [];
 		const items: SelectItem[] = [];
-		const fallbackMarker = this.#theme.getSymbolPreset() === "ascii" ? "->" : "↳";
-		for (const role of this.#currentRoles) {
+		const roles = this.#currentRoles;
+		const autoModels = profile ? this.#deps.models.previewAuto(roles, profile.models) : undefined;
+		const ascii = this.#theme.getSymbolPreset() === "ascii";
+		const fallbackMarker = ascii ? "->" : "↳";
+		for (const role of roles) {
+			const selector = profile && Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
+			const auto = autoModels?.get(role);
 			const roleRow: DetailRow = { kind: "role", role };
 			rows.push(roleRow);
 			items.push({
 				value: String(items.length),
-				label: roleTag(role, this.#deps.settings) ?? role,
-				description: this.#roleDescription(profile, role),
+				label: sanitizeText(roleTag(role, this.#deps.settings) ?? role).replace(/\s+/g, " ").trim(),
+				description: selector
+					? sanitizeText(selector).replace(/\s+/g, " ").trim()
+					: auto
+						? `auto ${ascii ? "->" : "→"} ${auto.provider}/${auto.id}`
+						: "Auto",
 			});
-			for (const [index, selector] of (profile?.fallbackChains?.[role] ?? []).entries()) {
+			const chain = profile?.fallbackChains;
+			if (!chain || !Object.hasOwn(chain, role)) continue;
+			for (const [index, fallback] of chain[role].entries()) {
 				rows.push({ kind: "fallback", role, index });
 				items.push({
 					value: String(items.length),
-					label: `  ${fallbackMarker} ${selector}`,
+					label: "",
+					description: `${fallbackMarker} ${sanitizeText(fallback).replace(/\s+/g, " ").trim()}`,
 				});
 			}
 		}
@@ -1446,7 +1459,25 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			items,
 			Math.max(1, this.#tui.terminal.rows),
 			this.#panel === "details" ? this.#focusedSelectListTheme : this.#unfocusedSelectListTheme,
-			{ overflowSearch: false },
+			{
+				overflowSearch: false,
+				measureItem: () => 1,
+				renderItem: ({ item, index, width, selected, hovered, theme }) => {
+					const cursor = theme.symbols.cursor;
+					const cursorWidth = visibleWidth(cursor) + 1;
+					const prefix = selected ? `${cursor} ` : padding(cursorWidth);
+					const available = Math.max(0, width - cursorWidth);
+					const modelColumn = Math.min(32, Math.floor(available / 2));
+					const fallback = rows[index]?.kind === "fallback";
+					// /models starts the branch one cell before the primary selector.
+					const label = fallback
+						? padding(Math.max(0, modelColumn - 1))
+						: fit(item.label, Math.max(0, modelColumn - 2)) + padding(Math.min(modelColumn, 2));
+					const model = truncateToWidth(item.description ?? "", available - visibleWidth(label));
+					const line = selected ? theme.selectedText(prefix + label + model) : prefix + label + theme.description(model);
+					return [hovered && theme.hovered ? theme.hovered(line) : line];
+				},
+			},
 		);
 		if (items.length > 0) list.setSelectedIndex(clamp(this.#detailRowIndex(), 0, items.length - 1));
 		list.onSelectionChange = item => {
@@ -1461,10 +1492,6 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#detailList = list;
 	}
 
-	#roleDescription(profile: ModelProfile | undefined, role: string): string {
-		const selector = profile?.models[role];
-		return selector ?? "Auto";
-	}
 
 	#runAction<T>(
 		label: string,

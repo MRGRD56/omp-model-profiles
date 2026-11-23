@@ -75,7 +75,7 @@ Opening the manager clears the screen before reading profiles. If loading takes 
 
 `Ctrl+N` opens the same creation form with the original name filled in. Edit it to a unique name before saving. The new profile copies the selected profile without changing the active OMP settings.
 
-Fallbacks appear as indented rows under their role, in retry order, like in `/models`. A newly selected fallback inherits the primary's reasoning effort by default; use `t` to set an explicit effort or return to inheritance. Edits change only the saved profile until you apply it.
+The role list shows `auto → provider/model` when OMP can resolve a role without an explicit profile assignment. The preview uses the selected profile's assignments and does not apply it. Fallbacks appear under the role in the model column, in retry order, as in `/models`. A newly selected fallback inherits the primary's reasoning effort by default; use `t` to set an explicit effort or return to inheritance. Edits change only the saved profile until you apply it.
 
 New profiles capture the global role fallback chains. Applying a profile updates primary assignments in the configured global or project layer and writes its role chains to **global** `retry.fallbackChains`, like `/models`. Model- and provider-specific rules and project overrides are left untouched. A profile that manages fallbacks replaces all global role chains, including clearing them when its list is empty. Older profiles without fallback data leave existing chains unchanged until you edit a fallback in that profile.
 
