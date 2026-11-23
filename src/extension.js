@@ -193,6 +193,43 @@ function isPlainObject(value) {
 function schemaError(message, filePath) {
   return new ProfileStoreError("schema", message, filePath);
 }
+function defineOwn(object, key, value) {
+  Object.defineProperty(object, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
+  });
+}
+function validateFallbackChains(value, where, filePath) {
+  if (!isPlainObject(value))
+    throw schemaError(`${where}.fallbackChains must be a mapping`, filePath);
+  const fallbackChains = {};
+  for (const [role, chain] of Object.entries(value)) {
+    if (role.length === 0 || role.includes("/")) {
+      throw schemaError(`${where}.fallbackChains contains an invalid role key "${role}"`, filePath);
+    }
+    if (!Array.isArray(chain)) {
+      throw schemaError(`${where}.fallbackChains["${role}"] must be an array`, filePath);
+    }
+    const selectors = [];
+    for (const selector of chain) {
+      if (typeof selector !== "string" || selector.length === 0) {
+        throw schemaError(`${where}.fallbackChains["${role}"] must contain non-empty selectors`, filePath);
+      }
+      selectors.push(selector);
+    }
+    defineOwn(fallbackChains, role, selectors);
+  }
+  return fallbackChains;
+}
+function cloneFallbackChains(fallbackChains) {
+  const clone = {};
+  for (const [role, chain] of Object.entries(fallbackChains)) {
+    defineOwn(clone, role, [...chain]);
+  }
+  return clone;
+}
 function assertKnownKeys(object, allowed, where, filePath) {
   for (const key of Object.keys(object)) {
     if (!allowed.includes(key)) {
@@ -216,8 +253,9 @@ function validateProfiles(data, filePath) {
     const where = `profiles[${index}]`;
     if (!isPlainObject(item))
       throw schemaError(`${where} must be a mapping`, filePath);
-    assertKnownKeys(item, ["id", "name", "models", "lastUsedAt"], where, filePath);
-    const { id, name, models, lastUsedAt } = item;
+    assertKnownKeys(item, ["id", "name", "models", "fallbackChains", "lastUsedAt"], where, filePath);
+    const { id, name, models, fallbackChains, lastUsedAt } = item;
+    const hasFallbackChains = Object.hasOwn(item, "fallbackChains");
     if (typeof id !== "string" || id.length === 0) {
       throw schemaError(`${where}.id must be a non-empty string`, filePath);
     }
@@ -249,17 +287,14 @@ function validateProfiles(data, filePath) {
       if (typeof selector !== "string" || selector.length === 0) {
         throw schemaError(`${where}.models["${role}"] must be a non-empty string`, filePath);
       }
-      Object.defineProperty(modelMap, role, {
-        value: selector,
-        enumerable: true,
-        writable: true,
-        configurable: true
-      });
+      defineOwn(modelMap, role, selector);
     }
+    const normalizedFallbackChains = hasFallbackChains ? validateFallbackChains(fallbackChains, where, filePath) : undefined;
     profiles.push({
       id,
       name: normalizedName,
       models: modelMap,
+      ...normalizedFallbackChains === undefined ? {} : { fallbackChains: normalizedFallbackChains },
       ...normalizedLastUsedAt === undefined ? {} : { lastUsedAt: normalizedLastUsedAt }
     });
   }
@@ -310,7 +345,7 @@ class ProfileStore {
   get profiles() {
     return this.#current.profiles;
   }
-  async create(snapshot, name) {
+  async create(snapshot, name, fallbackChains) {
     this.#assertLoaded();
     const next = this.#clone();
     const trimmed = name?.trim();
@@ -323,7 +358,8 @@ class ProfileStore {
     const profile = {
       id: crypto.randomUUID(),
       name: finalName,
-      models: { ...snapshot }
+      models: { ...snapshot },
+      ...fallbackChains === undefined ? {} : { fallbackChains: validateFallbackChains(fallbackChains, "new profile", this.filePath) }
     };
     next.profiles.push(profile);
     await this.#persist(validateProfiles(next, this.filePath));
@@ -359,12 +395,32 @@ class ProfileStore {
     } else {
       if (selector.length === 0)
         throw schemaError("Selector must not be empty", this.filePath);
-      Object.defineProperty(profile.models, role, {
-        value: selector,
-        enumerable: true,
-        writable: true,
-        configurable: true
-      });
+      defineOwn(profile.models, role, selector);
+    }
+    await this.#persist(validateProfiles(next, this.filePath));
+    return profile;
+  }
+  async setFallbackChain(id, role, chain) {
+    this.#assertLoaded();
+    if (role.length === 0 || role.includes("/")) {
+      throw schemaError("Fallback role must be non-empty and contain no slash", this.filePath);
+    }
+    if (!Array.isArray(chain))
+      throw schemaError("Fallback chain must be an array", this.filePath);
+    for (const selector of chain) {
+      if (typeof selector !== "string" || selector.length === 0) {
+        throw schemaError("Fallback chain must contain non-empty selectors", this.filePath);
+      }
+    }
+    const next = this.#clone();
+    const profile = next.profiles.find((candidate) => candidate.id === id);
+    if (!profile)
+      throw new ProfileStoreError("io", `Profile not found: ${id}`, this.filePath);
+    profile.fallbackChains ??= {};
+    if (chain.length === 0) {
+      delete profile.fallbackChains[role];
+    } else {
+      defineOwn(profile.fallbackChains, role, [...chain]);
     }
     await this.#persist(validateProfiles(next, this.filePath));
     return profile;
@@ -403,6 +459,7 @@ class ProfileStore {
         id: profile.id,
         name: profile.name,
         models: { ...profile.models },
+        ...profile.fallbackChains === undefined ? {} : { fallbackChains: cloneFallbackChains(profile.fallbackChains) },
         ...profile.lastUsedAt === undefined ? {} : { lastUsedAt: profile.lastUsedAt }
       }))
     };
@@ -548,6 +605,19 @@ function parseModelString(modelStr, options) {
   }
   return { provider, id };
 }
+var UPSTREAM_ROUTING_SLUG = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
+function splitUpstreamRouting(pattern) {
+  const at = pattern.lastIndexOf("@");
+  if (at <= 0)
+    return;
+  const rest = pattern.slice(at + 1);
+  const colon = rest.indexOf(":");
+  const upstream = colon === -1 ? rest : rest.slice(0, colon);
+  if (!UPSTREAM_ROUTING_SLUG.test(upstream))
+    return;
+  const trailing = colon === -1 ? "" : rest.slice(colon);
+  return { base: pattern.slice(0, at) + trailing, upstream };
+}
 
 // src/profiles-dialog.ts
 import {
@@ -561,13 +631,14 @@ import { createModelBrowserSource as createModelBrowserSource2 } from "@oh-my-pi
 
 // src/apply-profile.ts
 import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 // src/roles.ts
 import { getKnownRoleIds, getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
-function orderedRoleIds(settings, profileModels) {
+function orderedRoleIds(settings, profileModels, profileFallbackChains) {
   const ids = getKnownRoleIds(settings);
   const seen = new Set(ids);
-  for (const role of Object.keys(profileModels)) {
+  for (const role of [...Object.keys(profileModels), ...Object.keys(profileFallbackChains ?? {})]) {
     if (!seen.has(role)) {
       seen.add(role);
       ids.push(role);
@@ -599,20 +670,96 @@ function snapshotLayerModelRoles(settings, storage) {
   }
   return Object.fromEntries(entries);
 }
-async function applyProfile(profile, settings, models, session) {
-  const storage = cfgModelRoleStorage.get(settings);
-  const unavailable = [];
-  for (const [role, selector] of Object.entries(profile.models)) {
-    if (selector.length > 0 && !models.resolve(role, selector)) {
-      unavailable.push(role);
+var RETRY_FALLBACK_CHAINS_ID = "retry.fallbackChains";
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function retryFallbackChainsSetting() {
+  const setting = lookup(RETRY_FALLBACK_CHAINS_ID);
+  if (!setting)
+    throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not registered`);
+  if (setting.type !== "record")
+    throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not a record`);
+  return setting;
+}
+function rawGlobalFallbackChains(settings, setting) {
+  let raw = settings.getGlobalSettings();
+  for (const segment of setting.segments) {
+    if (!isRecord(raw))
+      return {};
+    raw = raw[segment];
+  }
+  return isRecord(raw) ? raw : {};
+}
+function roleFallbackChains(chains) {
+  return Object.fromEntries(Object.entries(chains).filter(([key]) => !key.includes("/")));
+}
+function fallbackChainsEqual(left, right) {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length)
+    return false;
+  for (let i = 0;i < leftKeys.length; i++) {
+    if (leftKeys[i] !== rightKeys[i])
+      return false;
+    const leftChain = left[leftKeys[i]];
+    const rightChain = right[rightKeys[i]];
+    if (!Array.isArray(leftChain) || !Array.isArray(rightChain) || leftChain.length !== rightChain.length) {
+      return false;
+    }
+    if (!leftChain.every((selector, j) => selector === rightChain[j]))
+      return false;
+  }
+  return true;
+}
+function snapshotRoleFallbackChains(settings) {
+  const raw = rawGlobalFallbackChains(settings, retryFallbackChainsSetting());
+  const entries = [];
+  for (const [role, chain] of Object.entries(raw)) {
+    if (role.length > 0 && !role.includes("/") && Array.isArray(chain) && chain.every((selector) => typeof selector === "string" && selector.length > 0)) {
+      entries.push([role, chain]);
     }
   }
-  if (unavailable.length > 0) {
-    return { storage, ok: false, unavailableRoles: unavailable, switchedDefault: false };
+  return Object.fromEntries(entries);
+}
+function prepareRoleFallbackChains(settings, profileChains) {
+  const setting = retryFallbackChainsSetting();
+  const current = rawGlobalFallbackChains(settings, setting);
+  const currentRoles = roleFallbackChains(current);
+  const nextRoles = roleFallbackChains(profileChains);
+  if (fallbackChainsEqual(currentRoles, nextRoles))
+    return;
+  const unrelated = Object.entries(current).filter(([key]) => key.includes("/"));
+  return { setting, merged: Object.fromEntries([...unrelated, ...Object.entries(nextRoles)]) };
+}
+async function applyProfile(profile, settings, models, session) {
+  const storage = cfgModelRoleStorage.get(settings);
+  const unavailable = new Set;
+  for (const [role, selector] of Object.entries(profile.models)) {
+    if (selector.length > 0 && !models.resolve(role, selector))
+      unavailable.add(role);
+  }
+  if (profile.fallbackChains !== undefined) {
+    for (const [role, chain] of Object.entries(profile.fallbackChains)) {
+      if (role.includes("/"))
+        continue;
+      for (const selector of chain) {
+        const candidate = selector.trim();
+        if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
+          unavailable.add(role);
+        }
+      }
+    }
+  }
+  if (unavailable.size > 0) {
+    return { storage, ok: false, unavailableRoles: [...unavailable], switchedDefault: false };
   }
   const roles = new Set(Object.keys(snapshotLayerModelRoles(settings, storage)));
   for (const role of orderedRoleIds(settings, profile.models))
     roles.add(role);
+  const fallbackUpdate = profile.fallbackChains === undefined ? undefined : prepareRoleFallbackChains(settings, profile.fallbackChains);
+  if (fallbackUpdate)
+    fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
   if (storage === "global") {
     for (const role of roles) {
       settings.setModelRole(role, Object.hasOwn(profile.models, role) ? profile.models[role] : undefined);
@@ -656,7 +803,7 @@ async function applyProfile(profile, settings, models, session) {
   }
   return { storage, ok: true, unavailableRoles: [], switchedDefault, defaultModel, warning };
 }
-function isProfileActive(profile, target) {
+function isProfileActive(profile, target, targetFallbackChains) {
   const profileKeys = Object.keys(profile.models);
   const targetKeys = Object.keys(target);
   if (profileKeys.length !== targetKeys.length)
@@ -665,13 +812,23 @@ function isProfileActive(profile, target) {
     if (!Object.hasOwn(target, key) || profile.models[key] !== target[key])
       return false;
   }
+  if (profile.fallbackChains !== undefined && !fallbackChainsEqual(profile.fallbackChains, targetFallbackChains)) {
+    return false;
+  }
   return true;
 }
 
 // src/profiles-dialog.ts
 var WIDE_MIN_COLUMNS = 72;
 var DEFAULT_EFFORT_VALUE = "__default_effort__";
+var OFF_EFFORT_VALUE = "__off_effort__";
 var CREATE_VALUE = "__create__";
+function isWildcardSelector(selector) {
+  return selector.includes("*") || selector.includes("?");
+}
+function cleanEffortDescription(description) {
+  return description.replace(/\s*\([^)]*\btokens?\b[^)]*\)/i, "").trim();
+}
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -787,27 +944,32 @@ class ProfilesDialog {
   #sidebarIndex = 0;
   #profileOrder = [];
   #selectedRole;
+  #selectedFallback;
   #busy = false;
   #busyLabel = "";
   #error;
   #notice;
   #pending = null;
   #detailList;
+  #detailRows = [];
   #renameInput = new Input;
   #renameError;
   #renameProfileId;
   #createInput = new Input;
   #createError;
   #createSuggestedName;
-  #createSourceModels;
+  #createSourceProfile;
   #deleteProfileId;
   #pickProfileId;
   #pickRole;
   #pickModelBrowser;
+  #pickEffortList;
   #pickOriginalSelector;
   #pickResolvedSelector;
-  #pickEffortList;
   #pickPendingModelSelector;
+  #pickFallbackIndex;
+  #effortPickerKind;
+  #effortReturnMode = "pick-model";
   #disposed = false;
   #terminalTooSmall = false;
   constructor(tui, theme, deps) {
@@ -825,8 +987,9 @@ class ProfilesDialog {
     this.#createInput.onSubmit = (value) => void this.#commitCreate(value);
     this.#createInput.onEscape = () => this.#cancelCreate();
     this.#detailList = this.#emptyList();
-    const target = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
-    const activeIndex = this.#orderedProfiles.findIndex((profile) => isProfileActive(profile, target));
+    const targetPrimary = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
+    const targetFallback = snapshotRoleFallbackChains(this.#deps.settings);
+    const activeIndex = this.#orderedProfiles.findIndex((profile) => isProfileActive(profile, targetPrimary, targetFallback));
     if (activeIndex >= 0)
       this.#sidebarIndex = activeIndex;
     this.#normalizeSidebar();
@@ -893,6 +1056,7 @@ class ProfilesDialog {
       filteredProfileNames: this.#filteredProfiles.map((p) => p.name),
       selectedProfile: profile?.name ?? null,
       selectedRole: this.#selectedRole ?? null,
+      selectedFallback: this.#selectedFallback ?? null,
       roles: this.#currentRoles,
       renameValue: this.#renameInput.getValue(),
       renameError: this.#renameError ?? null,
@@ -965,12 +1129,13 @@ class ProfilesDialog {
     const query = this.#searchQuery.trim().toLowerCase();
     const profiles = query ? orderedProfiles.filter((profile2) => profile2.name.toLowerCase().includes(query)) : orderedProfiles;
     const profile = profiles[this.#sidebarIndex];
-    const roles = profile ? orderedRoleIds(this.#deps.settings, profile.models) : [];
-    const target = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
+    const roles = profile ? orderedRoleIds(this.#deps.settings, profile.models, profile.fallbackChains) : [];
+    const targetPrimary = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
+    const targetFallback = snapshotRoleFallbackChains(this.#deps.settings);
     const out = [];
     if (wide) {
       const sidebarWidth = this.#sidebarWidth(width);
-      const sidebar = this.#renderSidebarWindow(sidebarWidth, bodyRows, profiles, target);
+      const sidebar = this.#renderSidebarWindow(sidebarWidth, bodyRows, profiles, targetPrimary, targetFallback);
       const detail = this.#renderDetailWindow(splitBodyWidth(width, sidebarWidth), bodyRows, profile, roles);
       out.push(topBorderSplit(this.#theme, width, this.#title(profile), sidebarWidth));
       for (let i = 0;i < bodyRows; i++) {
@@ -979,7 +1144,7 @@ class ProfilesDialog {
       out.push(dividerSplit(this.#theme, width, sidebarWidth));
     } else {
       const inner = Math.max(1, width - 4);
-      const lines = this.#panel === "profiles" ? this.#renderSidebarWindow(inner, bodyRows, profiles, target) : this.#renderDetailWindow(inner, bodyRows, profile, roles);
+      const lines = this.#panel === "profiles" ? this.#renderSidebarWindow(inner, bodyRows, profiles, targetPrimary, targetFallback) : this.#renderDetailWindow(inner, bodyRows, profile, roles);
       out.push(topBorder(this.#theme, width, this.#title(profile)));
       for (let i = 0;i < bodyRows; i++)
         out.push(row(this.#theme, lines[i] ?? "", width));
@@ -998,7 +1163,7 @@ class ProfilesDialog {
   #sidebarSelectedVisualIndex(profileCount) {
     return this.#sidebarIndex < profileCount ? this.#sidebarIndex : profileCount + (profileCount > 0 ? 1 : 0);
   }
-  #renderSidebarWindow(inner, rows, profiles, target) {
+  #renderSidebarWindow(inner, rows, profiles, targetPrimary, targetFallback) {
     const profileCount = profiles.length;
     const totalRows = this.#sidebarVisualRows(profileCount);
     const selectedRow = this.#sidebarSelectedVisualIndex(profileCount);
@@ -1011,7 +1176,7 @@ class ProfilesDialog {
       if (visualRow < profileCount) {
         const profile = profiles[visualRow];
         if (profile) {
-          out.push(this.#renderSidebarProfileRow(profile, inner, visualRow === this.#sidebarIndex, focused, target));
+          out.push(this.#renderSidebarProfileRow(profile, inner, visualRow === this.#sidebarIndex, focused, targetPrimary, targetFallback));
         }
         continue;
       }
@@ -1023,13 +1188,13 @@ class ProfilesDialog {
     }
     return this.#padLines(out, rows);
   }
-  #renderSidebarProfileRow(profile, width, selected, focused, target) {
+  #renderSidebarProfileRow(profile, width, selected, focused, targetPrimary, targetFallback) {
     const cursorGlyph = this.#theme.nav.cursor || ">";
     const activeGlyph = this.#theme.status.success || "\u2713";
     const cursorWidth = Math.max(1, visibleWidth2(cursorGlyph));
     const activeWidth = Math.max(1, visibleWidth2(activeGlyph));
     const focusedSelection = selected && focused;
-    const active = isProfileActive(profile, target);
+    const active = isProfileActive(profile, targetPrimary, targetFallback);
     const badge = "ACTIVE";
     const showBadge = active && width >= cursorWidth + activeWidth + visibleWidth2(badge) + 6;
     const prefixWidth = cursorWidth + activeWidth + 2;
@@ -1098,12 +1263,13 @@ class ProfilesDialog {
       case "confirm-delete":
         return "Enter delete \xB7 Esc cancel \xB7 Ctrl+C close";
       case "pick-model":
-        return "\u2191/\u2193 models \xB7 Enter assign \xB7 type to search \xB7 Delete Auto \xB7 Esc back \xB7 Ctrl+C close";
+        return this.#pickFallbackIndex === undefined ? "\u2191/\u2193 models \xB7 Enter assign \xB7 type to search \xB7 Delete Auto \xB7 Esc back \xB7 Ctrl+C close" : `\u2191/\u2193 models \xB7 Enter ${this.#pickFallbackIndex === null ? "add" : "replace"} fallback \xB7 type to search \xB7 Esc back \xB7 Ctrl+C close`;
       case "pick-effort":
-        return "\u2191/\u2193 effort \xB7 Enter assign \xB7 Esc models \xB7 Ctrl+C close";
+        return `\u2191/\u2193 effort \xB7 Enter save \xB7 Esc ${this.#effortReturnMode === "pick-model" ? "models" : "details"} \xB7 Ctrl+C close`;
       case "browse":
-        if (this.#panel === "details")
-          return "Enter pick \xB7 n create \xB7 ^n clone \xB7 Tab profiles \xB7 Esc close \xB7 Ctrl+C close";
+        if (this.#panel === "details") {
+          return "Enter pick/replace \xB7 f add fallback \xB7 t effort \xB7 x/Del/Backspace remove \xB7 [ ]/Shift+\u2191\u2193 reorder \xB7 Tab profiles \xB7 Esc close";
+        }
         if (!hasProfile)
           return "Enter create \xB7 / search \xB7 Esc close \xB7 Ctrl+C close";
         return "Enter apply \xB7 n create \xB7 ^n clone \xB7 e rename \xB7 d delete \xB7 / search \xB7 Tab details \xB7 Esc/Ctrl+C close";
@@ -1156,7 +1322,8 @@ class ProfilesDialog {
     const role = this.#pickRole ?? "";
     const inner = Math.max(1, width - 4);
     const out = [];
-    out.push(topBorder(this.#theme, width, `Pick Model \xB7 ${roleDisplayName(role, this.#deps.settings)}`));
+    const action = this.#pickFallbackIndex === null ? "Add Fallback" : this.#pickFallbackIndex === undefined ? "Pick Model" : "Replace Fallback";
+    out.push(topBorder(this.#theme, width, `${action} \xB7 ${roleDisplayName(role, this.#deps.settings)}`));
     const status = this.#pickModelStatus();
     out.push(row(this.#theme, this.#theme.fg(status.color, ` ${status.text}`), width));
     const browser = this.#pickModelBrowser;
@@ -1195,12 +1362,23 @@ class ProfilesDialog {
       return { text: this.#busyLabel, color: "accent" };
     if (this.#error)
       return { text: this.#error, color: "error" };
-    if (!this.#pickOriginalSelector)
-      return { text: "Current assignment: Auto", color: "muted" };
-    if (!this.#pickResolvedSelector) {
-      return { text: `Saved selector is not currently available: ${this.#pickOriginalSelector}`, color: "warning" };
+    const fallback = this.#pickFallbackIndex !== undefined;
+    if (!this.#pickOriginalSelector) {
+      return {
+        text: fallback ? "Choose a model to add to the fallback chain" : "Current assignment: Auto",
+        color: "muted"
+      };
     }
-    return { text: `Current assignment: ${this.#pickOriginalSelector}`, color: "muted" };
+    if (!this.#pickResolvedSelector) {
+      return {
+        text: `${fallback ? "Saved fallback" : "Saved selector"} is not currently available: ${this.#pickOriginalSelector}`,
+        color: "warning"
+      };
+    }
+    return {
+      text: `${fallback ? "Current fallback" : "Current assignment"}: ${this.#pickOriginalSelector}`,
+      color: "muted"
+    };
   }
   #handleSidebarNavigation(data) {
     const items = this.#sidebarItems;
@@ -1220,6 +1398,7 @@ class ProfilesDialog {
       return false;
     if (nextIndex !== this.#sidebarIndex) {
       this.#sidebarIndex = nextIndex;
+      this.#selectedFallback = undefined;
       this.#selectRoleForProfile();
       this.#rebuildDetailList();
       this.#tui.requestRender();
@@ -1291,8 +1470,36 @@ class ProfilesDialog {
     }
     if (this.#panel === "profiles")
       this.#handleSidebarNavigation(data);
-    else
+    else if (!await this.#handleDetailAction(data))
       this.#detailList.handleInput(data);
+  }
+  async#handleDetailAction(data) {
+    const role = this.#selectedRole;
+    const printable = extractPrintableText(data);
+    if (role && printable === "f") {
+      this.#openPickModel(role, null);
+      return true;
+    }
+    if (role && printable === "t") {
+      this.#openEffortForSelectedRow();
+      return true;
+    }
+    const fallback = this.#selectedFallback;
+    if (!fallback)
+      return false;
+    if (data === "[" || matchesKey2(data, "shift+up")) {
+      await this.#moveFallback(fallback.role, fallback.index, -1);
+      return true;
+    }
+    if (data === "]" || matchesKey2(data, "shift+down")) {
+      await this.#moveFallback(fallback.role, fallback.index, 1);
+      return true;
+    }
+    if (printable === "x" || matchesKey2(data, "backspace") || matchesKey2(data, "delete")) {
+      await this.#removeFallback(fallback.role, fallback.index);
+      return true;
+    }
+    return false;
   }
   #handleSearchInput(data) {
     const preferredProfileId = this.#currentProfile?.id;
@@ -1348,7 +1555,7 @@ class ProfilesDialog {
       await this.#applyProfile(profile);
   }
   #beginCreate(source) {
-    this.#createSourceModels = source?.models;
+    this.#createSourceProfile = source;
     this.#createSuggestedName = source ? undefined : nextFreeName(this.#deps.store.profiles);
     this.#createError = undefined;
     this.#createInput.setValue(source?.name ?? "");
@@ -1361,7 +1568,12 @@ class ProfilesDialog {
       this.#createError = "Name must not be empty";
       return;
     }
-    const profile = await this.#runAction("Saving\u2026", () => this.#deps.store.create(this.#createSourceModels ?? snapshotModelRoles(this.#deps.settings), name), (error) => {
+    const profile = await this.#runAction("Saving\u2026", () => {
+      const source = this.#createSourceProfile;
+      const models = source?.models ?? snapshotModelRoles(this.#deps.settings);
+      const fallbackChains = source ? source.fallbackChains : snapshotRoleFallbackChains(this.#deps.settings);
+      return this.#deps.store.create(models, name, fallbackChains);
+    }, (error) => {
       this.#createError = error.message;
     });
     if (!profile)
@@ -1370,17 +1582,18 @@ class ProfilesDialog {
     this.#createInput.focused = false;
     this.#createError = undefined;
     this.#createSuggestedName = undefined;
-    this.#createSourceModels = undefined;
+    this.#createSourceProfile = undefined;
     this.#mode = "browse";
     this.#notice = `Created ${profile.name}`;
     this.#selectedRole = undefined;
+    this.#selectedFallback = undefined;
     this.#normalizeSidebar(profile.id);
   }
   #cancelCreate() {
     this.#createInput.focused = false;
     this.#createError = undefined;
     this.#createSuggestedName = undefined;
-    this.#createSourceModels = undefined;
+    this.#createSourceProfile = undefined;
     this.#mode = "browse";
   }
   async#applyProfile(profile) {
@@ -1459,23 +1672,25 @@ class ProfilesDialog {
     this.#notice = "Profile deleted";
     this.#normalizeSidebar();
   }
-  #openPickModel(role) {
+  #openPickModel(role, fallbackIndex) {
     const profile = this.#currentProfile;
     if (!profile)
       return;
     this.#pickProfileId = profile.id;
     this.#pickRole = role;
+    this.#pickFallbackIndex = fallbackIndex;
     this.#error = undefined;
     this.#notice = undefined;
     const models = [...this.#deps.models.list(role)];
     const items = buildBrowserItems(models);
     sortModelItems(items);
-    const currentSelector = profile.models[role];
-    const currentModel = currentSelector ? this.#deps.models.resolve(role, currentSelector) : undefined;
+    const currentSelector = fallbackIndex === undefined ? profile.models[role] : fallbackIndex === null ? undefined : profile.fallbackChains?.[role]?.[fallbackIndex];
+    const currentModel = currentSelector && !isWildcardSelector(currentSelector) ? this.#deps.models.resolve(role, currentSelector) : undefined;
     const currentBaseSelector = currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined;
     const resolvedSelector = currentBaseSelector && items.some((item) => item.selector === currentBaseSelector) ? currentBaseSelector : undefined;
     this.#pickOriginalSelector = currentSelector;
     this.#pickResolvedSelector = resolvedSelector;
+    this.#pickPendingModelSelector = undefined;
     const browser = new ModelBrowser(createModelBrowserSource2(this.#deps.settings), {
       showProvider: true,
       markOverContext: false,
@@ -1495,61 +1710,149 @@ class ProfilesDialog {
     const browser = this.#pickModelBrowser;
     if (!browser)
       return;
-    if (browser.query.length === 0 && matchesKey2(data, "delete")) {
+    if (this.#pickFallbackIndex === undefined && browser.query.length === 0 && matchesKey2(data, "delete")) {
       this.#savePickedSelector(undefined);
       return;
     }
     browser.handleInput(data);
   }
   #choosePickModel(item) {
+    if (this.#pickFallbackIndex !== undefined) {
+      this.#savePickedSelector(item.selector);
+      return;
+    }
     const efforts = item.model.reasoning ? item.model.thinking?.efforts ?? [] : [];
     if (efforts.length === 0) {
       this.#savePickedSelector(item.selector);
       return;
     }
-    this.#openEffortPicker(item, efforts);
+    this.#openEffortPicker(item, efforts, "primary-picker");
   }
-  #openEffortPicker(item, efforts) {
-    this.#pickPendingModelSelector = item.selector;
+  #openEffortPicker(item, efforts, kind) {
+    this.#effortPickerKind = kind;
+    this.#pickPendingModelSelector ??= item.selector;
     const selectItems = [
       {
         value: DEFAULT_EFFORT_VALUE,
-        label: "default",
-        description: "Use the model default (no explicit effort suffix)"
+        label: kind === "fallback-direct" ? "inherit" : "default",
+        description: kind === "fallback-direct" ? "Inherit the primary model's reasoning effort" : "Use the model default (no explicit effort suffix)"
       },
+      ...kind === "primary-direct" || kind === "fallback-direct" ? [
+        {
+          value: OFF_EFFORT_VALUE,
+          label: "off",
+          description: "No reasoning"
+        }
+      ] : [],
       ...efforts.map((effort) => {
         const metadata = getThinkingLevelMetadata(effort);
-        return { value: effort, label: metadata.label, description: metadata.description };
+        return {
+          value: effort,
+          label: metadata.label,
+          description: cleanEffortDescription(metadata.description)
+        };
       })
     ];
     const list = new SelectList(selectItems, selectItems.length, this.#focusedSelectListTheme, {
       overflowSearch: false
     });
-    let selectedEffort = item.model.thinking?.defaultLevel;
-    if (item.selector === this.#pickResolvedSelector && this.#pickOriginalSelector) {
-      const parsed = parseModelString(this.#pickOriginalSelector, {
-        allowMaxSuffix: true,
-        isLiteralModelId: (provider, id) => provider === item.model.provider && id === item.model.id
-      });
-      selectedEffort = efforts.find((effort) => effort === parsed?.thinkingLevel) ?? selectedEffort;
+    let selectedValue = DEFAULT_EFFORT_VALUE;
+    if (kind === "primary-picker") {
+      selectedValue = item.model.thinking?.defaultLevel ?? DEFAULT_EFFORT_VALUE;
     }
-    const selectedIndex = selectedEffort ? selectItems.findIndex((selectItem) => selectItem.value === selectedEffort) : 0;
+    if (item.selector === this.#pickResolvedSelector && this.#pickOriginalSelector) {
+      const level = this.#selectorThinkingLevel(this.#pickOriginalSelector, item);
+      if (level === "off" && (kind === "primary-direct" || kind === "fallback-direct")) {
+        selectedValue = OFF_EFFORT_VALUE;
+      } else if (level && efforts.some((effort) => effort === level)) {
+        selectedValue = level;
+      } else if (kind === "primary-direct" || kind === "fallback-direct") {
+        selectedValue = DEFAULT_EFFORT_VALUE;
+      }
+    }
+    const selectedIndex = selectItems.findIndex((selectItem) => selectItem.value === selectedValue);
     list.setSelectedIndex(selectedIndex >= 0 ? selectedIndex : 0);
     list.onSelect = (selectItem) => void this.#commitPickEffort(selectItem.value);
     list.onCancel = () => {
       this.#pickEffortList = undefined;
+      this.#effortPickerKind = undefined;
       this.#pickPendingModelSelector = undefined;
-      this.#mode = "pick-model";
+      if (this.#effortReturnMode === "pick-model") {
+        this.#mode = "pick-model";
+      } else {
+        this.#closePickModel();
+      }
       this.#tui.requestRender();
     };
     this.#pickEffortList = list;
     this.#mode = "pick-effort";
   }
+  #selectorThinkingLevel(selector, item) {
+    if (`${item.model.provider}/${item.model.id}`.toLowerCase() === selector.toLowerCase())
+      return;
+    const options = {
+      allowMaxSuffix: true,
+      allowAutoAlias: true,
+      isLiteralModelId: (provider, id) => provider.toLowerCase() === item.model.provider.toLowerCase() && id.toLowerCase() === item.model.id.toLowerCase()
+    };
+    const direct = parseModelString(selector, options);
+    if (direct && direct.provider.toLowerCase() === item.model.provider.toLowerCase() && direct.id.toLowerCase() === item.model.id.toLowerCase()) {
+      return direct.thinkingLevel;
+    }
+    const routed = splitUpstreamRouting(selector);
+    if (!routed)
+      return;
+    const parsed = parseModelString(routed.base, options);
+    if (!parsed || parsed.provider.toLowerCase() !== item.model.provider.toLowerCase() || parsed.id.toLowerCase() !== item.model.id.toLowerCase()) {
+      return;
+    }
+    return parsed.thinkingLevel;
+  }
+  #selectorBase(selector, item) {
+    if (!this.#selectorThinkingLevel(selector, item))
+      return selector;
+    const colon = selector.lastIndexOf(":");
+    return colon > selector.indexOf("/") ? selector.slice(0, colon) : selector;
+  }
+  #openEffortForSelectedRow() {
+    const profile = this.#currentProfile;
+    const role = this.#selectedRole;
+    if (!profile || !role)
+      return;
+    const fallbackIndex = this.#selectedFallback?.role === role ? this.#selectedFallback.index : undefined;
+    const selector = fallbackIndex === undefined ? profile.models[role] : profile.fallbackChains?.[role]?.[fallbackIndex];
+    if (!selector || isWildcardSelector(selector))
+      return;
+    const model = this.#deps.models.resolve(role, selector);
+    if (!model?.reasoning)
+      return;
+    if (!this.#deps.models.list(role).some((candidate) => candidate.provider === model.provider && candidate.id === model.id)) {
+      return;
+    }
+    const item = buildBrowserItems([model])[0];
+    if (!item)
+      return;
+    this.#pickProfileId = profile.id;
+    this.#pickRole = role;
+    this.#pickFallbackIndex = fallbackIndex;
+    this.#pickModelBrowser = undefined;
+    this.#pickOriginalSelector = selector;
+    this.#pickResolvedSelector = item.selector;
+    this.#pickPendingModelSelector = this.#selectorBase(selector, item);
+    this.#effortReturnMode = "browse";
+    this.#error = undefined;
+    this.#notice = undefined;
+    this.#openEffortPicker(item, model.thinking?.efforts ?? [], fallbackIndex === undefined ? "primary-direct" : "fallback-direct");
+  }
   async#commitPickEffort(effort) {
     const modelSelector = this.#pickPendingModelSelector;
     if (!modelSelector)
       return;
-    const selector = effort === DEFAULT_EFFORT_VALUE ? modelSelector : `${modelSelector}:${effort}`;
+    let selector = modelSelector;
+    if (effort === OFF_EFFORT_VALUE)
+      selector = `${modelSelector}:off`;
+    else if (effort !== DEFAULT_EFFORT_VALUE)
+      selector = `${modelSelector}:${effort}`;
     await this.#savePickedSelector(selector);
   }
   async#savePickedSelector(selector) {
@@ -1557,13 +1860,88 @@ class ProfilesDialog {
     const role = this.#pickRole;
     if (!profileId || !role)
       return;
-    const profile = await this.#runAction("Saving\u2026", () => this.#deps.store.setModel(profileId, role, selector));
-    if (!profile)
+    const fallbackIndex = this.#pickFallbackIndex;
+    if (fallbackIndex !== undefined) {
+      if (selector === undefined)
+        return;
+      const profile = this.#profileById(profileId);
+      if (!profile)
+        return;
+      const chain = [...profile.fallbackChains?.[role] ?? []];
+      let selectedIndex;
+      if (fallbackIndex === null) {
+        const existingIndex = chain.indexOf(selector);
+        if (existingIndex >= 0) {
+          this.#closePickModel();
+          this.#selectedRole = role;
+          this.#selectedFallback = { role, index: existingIndex };
+          this.#normalizeSidebar(profileId);
+          return;
+        }
+        chain.push(selector);
+        selectedIndex = chain.length - 1;
+      } else {
+        if (fallbackIndex >= chain.length)
+          return;
+        chain[fallbackIndex] = selector;
+        for (let index = chain.length - 1;index >= 0; index--) {
+          if (index !== fallbackIndex && chain[index] === selector)
+            chain.splice(index, 1);
+        }
+        selectedIndex = chain.indexOf(selector);
+      }
+      const updated2 = await this.#runAction("Saving\u2026", () => this.#deps.store.setFallbackChain(profileId, role, chain));
+      if (!updated2)
+        return;
+      this.#closePickModel();
+      this.#selectedRole = role;
+      this.#selectedFallback = { role, index: selectedIndex };
+      this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)} fallbacks`;
+      this.#normalizeSidebar(updated2.id);
+      return;
+    }
+    const updated = await this.#runAction("Saving\u2026", () => this.#deps.store.setModel(profileId, role, selector));
+    if (!updated)
       return;
     this.#closePickModel();
     this.#selectedRole = role;
+    this.#selectedFallback = undefined;
     this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)}`;
-    this.#normalizeSidebar(profile.id);
+    this.#normalizeSidebar(updated.id);
+  }
+  async#removeFallback(role, index) {
+    const profile = this.#currentProfile;
+    if (!profile)
+      return;
+    const chain = [...profile.fallbackChains?.[role] ?? []];
+    if (index >= chain.length)
+      return;
+    chain.splice(index, 1);
+    const nextIndex = chain.length > 0 ? Math.min(index, chain.length - 1) : undefined;
+    const updated = await this.#runAction("Saving\u2026", () => this.#deps.store.setFallbackChain(profile.id, role, chain));
+    if (!updated)
+      return;
+    this.#selectedRole = role;
+    this.#selectedFallback = nextIndex === undefined ? undefined : { role, index: nextIndex };
+    this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)} fallbacks`;
+    this.#normalizeSidebar(updated.id);
+  }
+  async#moveFallback(role, index, delta) {
+    const profile = this.#currentProfile;
+    if (!profile)
+      return;
+    const chain = [...profile.fallbackChains?.[role] ?? []];
+    const target = index + delta;
+    if (index < 0 || index >= chain.length || target < 0 || target >= chain.length)
+      return;
+    [chain[index], chain[target]] = [chain[target], chain[index]];
+    const updated = await this.#runAction("Saving\u2026", () => this.#deps.store.setFallbackChain(profile.id, role, chain));
+    if (!updated)
+      return;
+    this.#selectedRole = role;
+    this.#selectedFallback = { role, index: target };
+    this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)} fallbacks`;
+    this.#normalizeSidebar(updated.id);
   }
   #closePickModel() {
     this.#pickProfileId = undefined;
@@ -1573,6 +1951,9 @@ class ProfilesDialog {
     this.#pickEffortList = undefined;
     this.#pickPendingModelSelector = undefined;
     this.#pickResolvedSelector = undefined;
+    this.#pickFallbackIndex = undefined;
+    this.#effortPickerKind = undefined;
+    this.#effortReturnMode = "pick-model";
     this.#mode = "browse";
     this.#tui.requestRender();
   }
@@ -1584,20 +1965,40 @@ class ProfilesDialog {
   }
   #rebuildDetailList() {
     const profile = this.#currentProfile;
-    const roles = this.#currentRoles;
-    const items = roles.map((role) => ({
-      value: role,
-      label: roleTag(role, this.#deps.settings) ?? role,
-      description: this.#roleDescription(profile, role)
-    }));
+    const rows = [];
+    const items = [];
+    const fallbackMarker = this.#theme.getSymbolPreset() === "ascii" ? "->" : "\u21B3";
+    for (const role of this.#currentRoles) {
+      const roleRow = { kind: "role", role };
+      rows.push(roleRow);
+      items.push({
+        value: String(items.length),
+        label: roleTag(role, this.#deps.settings) ?? role,
+        description: this.#roleDescription(profile, role)
+      });
+      for (const [index, selector] of (profile?.fallbackChains?.[role] ?? []).entries()) {
+        rows.push({ kind: "fallback", role, index });
+        items.push({
+          value: String(items.length),
+          label: `  ${fallbackMarker} ${selector}`
+        });
+      }
+    }
+    this.#detailRows = rows;
     const list = new SelectList(items, Math.max(1, this.#tui.terminal.rows), this.#panel === "details" ? this.#focusedSelectListTheme : this.#unfocusedSelectListTheme, { overflowSearch: false });
     if (items.length > 0)
-      list.setSelectedIndex(clamp(this.#rolesIndex(), 0, items.length - 1));
+      list.setSelectedIndex(clamp(this.#detailRowIndex(), 0, items.length - 1));
     list.onSelectionChange = (item) => {
-      this.#selectedRole = item.value;
+      this.#selectDetailRow(item.value);
       this.#tui.requestRender();
     };
-    list.onSelect = (item) => void this.#openPickModel(item.value);
+    list.onSelect = (item) => {
+      const row2 = this.#detailRows[Number(item.value)];
+      if (row2?.kind === "fallback")
+        this.#openPickModel(row2.role, row2.index);
+      else if (row2)
+        this.#openPickModel(row2.role);
+    };
     this.#detailList = list;
   }
   #roleDescription(profile, role) {
@@ -1680,16 +2081,23 @@ class ProfilesDialog {
   }
   get #currentRoles() {
     const profile = this.#currentProfile;
-    return profile ? orderedRoleIds(this.#deps.settings, profile.models) : [];
+    return profile ? orderedRoleIds(this.#deps.settings, profile.models, profile.fallbackChains) : [];
   }
-  #rolesIndex() {
-    const roles = this.#currentRoles;
-    if (roles.length === 0)
-      return 0;
-    if (!this.#selectedRole)
-      return 0;
-    const index = roles.indexOf(this.#selectedRole);
-    return index === -1 ? 0 : index;
+  #detailRowIndex() {
+    if (this.#selectedFallback) {
+      const index2 = this.#detailRows.findIndex((row2) => row2.kind === "fallback" && row2.role === this.#selectedFallback?.role && row2.index === this.#selectedFallback.index);
+      if (index2 >= 0)
+        return index2;
+    }
+    const index = this.#detailRows.findIndex((row2) => row2.kind === "role" && row2.role === this.#selectedRole);
+    return index >= 0 ? index : 0;
+  }
+  #selectDetailRow(value) {
+    const row2 = this.#detailRows[Number(value)];
+    if (!row2)
+      return;
+    this.#selectedRole = row2.role;
+    this.#selectedFallback = row2.kind === "fallback" ? { role: row2.role, index: row2.index } : undefined;
   }
   #selectSidebarProfile(id) {
     const items = this.#sidebarItems;
@@ -1713,6 +2121,11 @@ class ProfilesDialog {
     const roles = this.#currentRoles;
     if (!this.#selectedRole || !roles.includes(this.#selectedRole)) {
       this.#selectedRole = roles[0];
+      this.#selectedFallback = undefined;
+    }
+    const chain = this.#currentProfile?.fallbackChains?.[this.#selectedRole ?? ""] ?? [];
+    if (!this.#selectedRole || this.#selectedFallback?.role !== this.#selectedRole || this.#selectedFallback !== undefined && this.#selectedFallback.index >= chain.length) {
+      this.#selectedFallback = undefined;
     }
   }
   #profileById(id) {

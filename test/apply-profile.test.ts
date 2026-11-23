@@ -1,10 +1,35 @@
 import { describe, expect, test } from "bun:test";
-import { applyProfile, type ConcreteThinkingLevel, type ModelRef } from "../src/apply-profile";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { applyProfile, isProfileActive, snapshotRoleFallbackChains, type ConcreteThinkingLevel, type ModelRef } from "../src/apply-profile";
 import type { ModelProfile } from "../src/profile-store";
 import { testSettings } from "./test-settings";
 
-function profile(models: Record<string, string>): ModelProfile {
-	return { id: "p1", name: "P", models };
+function profile(models: Record<string, string>, fallbackChains?: Record<string, string[]>): ModelProfile {
+	return {
+		id: "p1",
+		name: "P",
+		models,
+		...(fallbackChains === undefined ? {} : { fallbackChains }),
+	};
+}
+
+function setFallbackChains(settings: Settings, chains: Record<string, string[]>): void {
+	const setting = lookup("retry.fallbackChains");
+	if (!setting) throw new Error("Native retry.fallbackChains setting is not registered");
+	setting.set(settings, chains);
+}
+
+function persistedFallbackChains(settings: Settings): Record<string, unknown> {
+	const retry = settings.getGlobalSettings().retry;
+	if (typeof retry !== "object" || retry === null || Array.isArray(retry)) {
+		throw new Error("Global retry settings are not a record");
+	}
+	const chains = (retry as Record<string, unknown>).fallbackChains;
+	if (typeof chains !== "object" || chains === null || Array.isArray(chains)) {
+		throw new Error("Global retry.fallbackChains is not a record");
+	}
+	return chains as Record<string, unknown>;
 }
 
 function resolvingModels(resolve: (role: string, spec: string) => ModelRef | undefined) {
@@ -142,6 +167,154 @@ describe("applyProfile", () => {
 		expect(settings.getGlobalModelRole("stale-role")).toBe("provider/stale");
 	});
 
+	test("project-mode profiles manage global role chains and preserve native model rules", async () => {
+		const settings = testSettings({
+			modelRoleStorage: "project",
+			global: { default: "provider/global-default" },
+		});
+		setFallbackChains(settings, {
+			"openai/gpt-4.1": ["anthropic/claude:high"],
+			"provider/model-b": ["openai/gpt-5:low"],
+			default: ["provider/stale"],
+			staleRole: ["provider/stale"],
+		});
+		const fallbackChains = {
+			image: ["openai/gpt-image-1:high", "openai/*", "@tiny"],
+			default: ["anthropic/claude:max"],
+			tiny: [],
+		};
+
+		const outcome = await applyProfile(
+			profile({ default: "provider/project-default" }, fallbackChains),
+			settings,
+			resolvingModels((_role, spec) =>
+				spec.endsWith("/*") || spec.trim().startsWith("@") ? undefined : providerModel(spec),
+			),
+			session().api,
+		);
+
+		expect(outcome.ok).toBe(true);
+		expect(settings.getProjectModelRole("default")).toBe("provider/project-default");
+		expect(settings.getGlobalModelRole("default")).toBe("provider/global-default");
+		expect(snapshotRoleFallbackChains(settings)).toEqual({
+			image: ["openai/gpt-image-1:high", "openai/*", "@tiny"],
+			default: ["anthropic/claude:max"],
+			tiny: [],
+		});
+		expect(Object.keys(snapshotRoleFallbackChains(settings))).toEqual(["image", "default", "tiny"]);
+		expect(persistedFallbackChains(settings)).toEqual({
+			"openai/gpt-4.1": ["anthropic/claude:high"],
+			"provider/model-b": ["openai/gpt-5:low"],
+			image: ["openai/gpt-image-1:high", "openai/*", "@tiny"],
+			default: ["anthropic/claude:max"],
+			tiny: [],
+		});
+		expect(Object.keys(persistedFallbackChains(settings))).toEqual([
+			"openai/gpt-4.1",
+			"provider/model-b",
+			"image",
+			"default",
+			"tiny",
+		]);
+	});
+
+	test("legacy profiles leave global fallback chains unmanaged", async () => {
+		const settings = testSettings({ global: { default: "provider/old" } });
+		const originalChains = {
+			"provider/model": ["openai/native-fallback"],
+			default: ["provider/old-fallback"],
+			tiny: [],
+		};
+		setFallbackChains(settings, originalChains);
+
+		const outcome = await applyProfile(
+			profile({ default: "provider/new" }),
+			settings,
+			resolvingModels((_role, spec) => providerModel(spec)),
+			session().api,
+		);
+
+		expect(outcome.ok).toBe(true);
+		expect(settings.getGlobalModelRole("default")).toBe("provider/new");
+		expect(snapshotRoleFallbackChains(settings)).toEqual({
+			default: ["provider/old-fallback"],
+			tiny: [],
+		});
+		expect(persistedFallbackChains(settings)).toEqual(originalChains);
+	});
+
+	test("an explicit empty fallback map clears stale role chains only", async () => {
+		const settings = testSettings();
+		setFallbackChains(settings, {
+			"provider/model": ["openai/native-fallback"],
+			default: ["provider/stale"],
+			tiny: [],
+		});
+
+		const outcome = await applyProfile(
+			profile({}, {}),
+			settings,
+			resolvingModels(() => undefined),
+			session().api,
+		);
+
+		expect(outcome.ok).toBe(true);
+		expect(snapshotRoleFallbackChains(settings)).toEqual({});
+		expect(persistedFallbackChains(settings)).toEqual({
+			"provider/model": ["openai/native-fallback"],
+		});
+	});
+
+	test("an unavailable fallback aborts primary and fallback mutations", async () => {
+		const settings = testSettings({ global: { default: "provider/old", task: "provider/task-old" } });
+		const originalChains = {
+			"provider/model": ["openai/native-fallback"],
+			default: ["provider/old-fallback"],
+			task: [],
+		};
+		setFallbackChains(settings, originalChains);
+		const recorded = session();
+
+		const outcome = await applyProfile(
+			profile(
+				{ default: "missing/model" },
+				{ default: ["missing/fallback"], task: ["missing/task-fallback"] },
+			),
+			settings,
+			resolvingModels((_role, spec) => (spec.startsWith("missing/") ? undefined : providerModel(spec))),
+			recorded.api,
+		);
+
+		expect(outcome.ok).toBe(false);
+		expect(outcome.unavailableRoles).toEqual(["default", "task"]);
+		expect(settings.getModelRoles()).toEqual({ default: "provider/old", task: "provider/task-old" });
+		expect(snapshotRoleFallbackChains(settings)).toEqual({
+			default: ["provider/old-fallback"],
+			task: [],
+		});
+		expect(persistedFallbackChains(settings)).toEqual(originalChains);
+		expect(recorded.calls).toHaveLength(0);
+	});
+
+	test("preserves an explicitly empty role fallback chain", async () => {
+		const settings = testSettings();
+		setFallbackChains(settings, { "provider/model": ["openai/native-fallback"] });
+
+		const outcome = await applyProfile(
+			profile({}, { tiny: [] }),
+			settings,
+			resolvingModels(() => undefined),
+			session().api,
+		);
+
+		expect(outcome.ok).toBe(true);
+		expect(snapshotRoleFallbackChains(settings)).toEqual({ tiny: [] });
+		expect(persistedFallbackChains(settings)).toEqual({
+			"provider/model": ["openai/native-fallback"],
+			tiny: [],
+		});
+	});
+
 	test("unknown compile-time custom role is applied", async () => {
 		const settings = testSettings();
 		const models = resolvingModels((_role, spec) => providerModel(spec));
@@ -230,5 +403,70 @@ describe("applyProfile", () => {
 		expect(outcome.switchedDefault).toBe(true);
 		expect(outcome.defaultModel).toBe("openai-codex/gpt-5.6-luna");
 		expect(recorded.thinkingLevel()).toBe("max");
+	});
+});
+
+describe("snapshotRoleFallbackChains", () => {
+	test("filters native and malformed entries while preserving empty role chains", () => {
+		const settings = testSettings();
+		const getGlobalSettings = settings.getGlobalSettings.bind(settings);
+		let rawChains: unknown = {
+			"provider/model": ["native/fallback"],
+			"": ["invalid-role"],
+			malformed: ["", 3],
+			tiny: [],
+			task: ["provider/fallback"],
+		};
+		settings.getGlobalSettings = () => ({
+			...getGlobalSettings(),
+			retry: { fallbackChains: rawChains },
+		});
+
+		expect(snapshotRoleFallbackChains(settings)).toEqual({
+			tiny: [],
+			task: ["provider/fallback"],
+		});
+		rawChains = null;
+		expect(snapshotRoleFallbackChains(settings)).toEqual({});
+	});
+});
+
+describe("isProfileActive", () => {
+	test("compares fallback role order and ordered selectors", () => {
+		const current = profile(
+			{ default: "provider/model" },
+			{ task: ["provider/first", "provider/second"], tiny: [] },
+		);
+		const primary = { default: "provider/model" };
+
+		expect(
+			isProfileActive(current, primary, {
+				task: ["provider/first", "provider/second"],
+				tiny: [],
+			}),
+		).toBe(true);
+		expect(
+			isProfileActive(current, primary, {
+				task: ["provider/second", "provider/first"],
+				tiny: [],
+			}),
+		).toBe(false);
+		expect(
+			isProfileActive(current, primary, {
+				tiny: [],
+				task: ["provider/first", "provider/second"],
+			}),
+		).toBe(false);
+		expect(
+			isProfileActive(current, primary, {
+				task: ["provider/first", "provider/second"],
+			}),
+		).toBe(false);
+	});
+
+	test("legacy profiles leave fallback chains unmanaged", () => {
+		const legacy = profile({ default: "provider/model" });
+
+		expect(isProfileActive(legacy, { default: "provider/model" }, { task: ["provider/fallback"] })).toBe(true);
 	});
 });

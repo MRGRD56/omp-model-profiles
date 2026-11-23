@@ -77,6 +77,80 @@ describe("ProfileStore", () => {
 		expect(reloaded.profiles[0]?.models.default).toBe("anthropic/claude:low");
 	});
 
+	test("round-trips legacy profiles, explicit empty maps, and ordered fallback selectors", async () => {
+		const legacyYaml = [
+			"version: 1",
+			"profiles:",
+			"  - id: legacy",
+			"    name: Legacy",
+			"    models: {}",
+			"",
+		].join("\n");
+		await writeFile(path.join(dir, "model-profiles.yml"), legacyYaml, "utf8");
+
+		const store = new ProfileStore({ agentDir: dir });
+		const loaded = await store.load();
+		expect(Object.hasOwn(loaded.profiles[0] ?? {}, "fallbackChains")).toBe(false);
+		expect(await readFile(store.filePath, "utf8")).toBe(legacyYaml);
+
+		await store.rename("legacy", "Legacy renamed");
+		const explicitEmpty = await store.create({}, "Explicit empty", {});
+		const ordered = await store.create({}, "Ordered", {
+			tiny: [],
+			default: ["provider/first:high", "provider/second:low"],
+		});
+		await store.rename(ordered.id, "Ordered renamed");
+		await store.setModel(ordered.id, "default", "provider/primary");
+		const removed = await store.create({}, "Removed", { discard: ["provider/discard"] });
+		await store.remove(removed.id);
+		await store.markUsed(ordered.id, 100);
+
+		const reloaded = await new ProfileStore({ agentDir: dir }).load();
+		const legacyProfile = reloaded.profiles.find(profile => profile.id === "legacy");
+		const emptyProfile = reloaded.profiles.find(profile => profile.id === explicitEmpty.id);
+		const orderedProfile = reloaded.profiles.find(profile => profile.id === ordered.id);
+		expect(Object.hasOwn(legacyProfile ?? {}, "fallbackChains")).toBe(false);
+		expect(Object.hasOwn(emptyProfile ?? {}, "fallbackChains")).toBe(true);
+		expect(emptyProfile?.fallbackChains).toEqual({});
+		expect(orderedProfile?.fallbackChains?.tiny).toEqual([]);
+		expect(orderedProfile?.fallbackChains?.default).toEqual(["provider/first:high", "provider/second:low"]);
+	});
+
+	test("setFallbackChain preserves ordered selectors and an explicit map when clearing", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const profile = await store.create({}, "Fallbacks");
+		const clearedAbsent = await store.setFallbackChain(profile.id, "default", []);
+		expect(Object.hasOwn(clearedAbsent, "fallbackChains")).toBe(true);
+		expect(clearedAbsent.fallbackChains).toEqual({});
+
+		const updated = await store.setFallbackChain(profile.id, "default", ["provider/first", "provider/second"]);
+		expect(updated.fallbackChains?.default).toEqual(["provider/first", "provider/second"]);
+		const cleared = await store.setFallbackChain(profile.id, "default", []);
+		expect(Object.hasOwn(cleared, "fallbackChains")).toBe(true);
+		expect(cleared.fallbackChains).toEqual({});
+
+		const reloaded = await new ProfileStore({ agentDir: dir }).load();
+		expect(reloaded.profiles[0]?.fallbackChains).toEqual({});
+		await expectStoreError(store.setFallbackChain(profile.id, "", ["provider/a"]), "schema");
+		await expectStoreError(store.setFallbackChain(profile.id, "native/model", ["provider/a"]), "schema");
+		await expectStoreError(store.setFallbackChain(profile.id, "default", [""]), "schema");
+	});
+
+	test("preserves __proto__ as an own fallback role through mutations and reload", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const fallbackChains = JSON.parse('{"__proto__":["provider/model:high"]}') as Record<string, string[]>;
+		const profile = await store.create({}, "Prototype role", fallbackChains);
+		expect(Object.hasOwn(profile.fallbackChains ?? {}, "__proto__")).toBe(true);
+		expect(profile.fallbackChains?.["__proto__"]).toEqual(["provider/model:high"]);
+
+		await store.rename(profile.id, "Renamed");
+		const reloaded = await new ProfileStore({ agentDir: dir }).load();
+		expect(Object.hasOwn(reloaded.profiles[0]?.fallbackChains ?? {}, "__proto__")).toBe(true);
+		expect(reloaded.profiles[0]?.fallbackChains?.["__proto__"]).toEqual(["provider/model:high"]);
+	});
+
 	test("preserves a __proto__ role through load, mutation, and reload", async () => {
 		await writeFile(
 			path.join(dir, "model-profiles.yml"),
@@ -175,6 +249,32 @@ describe("ProfileStore", () => {
 
 		await writeFile(path.join(dir, "model-profiles.yml"), "version: 1\nprofiles: []\nunknown: x\n", "utf8");
 		await expectStoreError(new ProfileStore({ agentDir: dir }).load(), "schema");
+	});
+
+	test("rejects malformed fallback chains without rewriting the file", async () => {
+		const invalidMappings = [
+			'      "": [provider/a]',
+			"      native/model: [provider/a]",
+			"      default: provider/a",
+			'      default: [""]',
+			"      default: [provider/a, 42]",
+		];
+
+		for (const invalidMapping of invalidMappings) {
+			const raw = [
+				"version: 1",
+				"profiles:",
+				"  - id: p1",
+				"    name: Work",
+				"    models: {}",
+				"    fallbackChains:",
+				invalidMapping,
+				"",
+			].join("\n");
+			await writeFile(path.join(dir, "model-profiles.yml"), raw, "utf8");
+			await expectStoreError(new ProfileStore({ agentDir: dir }).load(), "schema");
+			expect(await readFile(path.join(dir, "model-profiles.yml"), "utf8")).toBe(raw);
+		}
 	});
 
 	test("external change between load and save yields conflict and preserves external content", async () => {

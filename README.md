@@ -6,9 +6,9 @@ An [Oh My Pi](https://github.com/can1357/oh-my-pi) extension for saving and swit
 
 ## Features
 
-- Save the current model-role assignments as a named profile.
+- Save the current primary model assignments and ordered retry fallback chains for roles as a named profile.
 - Apply a complete profile in one action.
-- Edit individual role assignments with OMP's model browser.
+- Edit primary and fallback models with OMP's model browser, and change their reasoning effort without reselecting the model.
 - Pick models OMP accepts for the role, including image, speech, and dictation models, and any model kind a future OMP release adds.
 - Rename, duplicate, search, and delete profiles.
 - Support built-in and custom OMP roles without maintaining a fixed role list.
@@ -27,13 +27,7 @@ Install the extension directly from GitHub:
 omp plugin install github:MRGRD56/omp-model-profiles
 ```
 
-Reload plugins in an active OMP session:
-
-```text
-/reload-plugins
-```
-
-Alternatively, restart OMP. Confirm the extension is enabled with:
+Restart OMP to load the extension. Confirm it is enabled with:
 
 ```sh
 omp plugin list --json
@@ -47,7 +41,7 @@ This extension ships a prebuilt entrypoint (`src/extension.js`), so an installat
 omp plugin install github:MRGRD56/omp-model-profiles --force
 ```
 
-Then reload plugins or restart OMP and verify `/profiles`. Stored profiles in `model-profiles.yml` are user data and are never removed or rewritten by an update.
+Restart OMP and verify `/profiles`. Stored profiles in `model-profiles.yml` are user data and are never removed or rewritten by an update.
 
 ## Usage
 
@@ -63,19 +57,29 @@ Opening the manager clears the screen before reading profiles. If loading takes 
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` | Select a profile or role |
-| `Enter` | Apply a profile or choose a model |
+| `↑` / `↓` | Select a profile, role, or fallback |
+| `Enter` | Apply a profile, choose a primary model, or replace the selected fallback |
 | `Tab` or `←` / `→` | Switch between profiles and role details |
-| `n` | Create a profile from the current assignments |
-| `Ctrl+N` | Duplicate the selected profile with the same model assignments |
+| `n` | Create a profile from the current assignments and role fallback chains |
+| `Ctrl+N` | Duplicate the selected profile with the same models and chains |
 | `e` | Rename the selected profile |
 | `d` | Delete the selected profile |
 | `/` | Search profiles |
-| `Delete` | Set the selected role to Auto while choosing a model |
+| `f` | Append a fallback to the selected role |
+| `[` / `]` or `Shift+↑` / `Shift+↓` | Move the selected fallback earlier or later |
+| `t` | Edit reasoning effort for the selected primary model or fallback |
+| `x`, `Backspace`, or `Delete` | Remove the selected fallback |
+| `Delete` | Set the role to Auto while choosing its primary model |
 | `Esc` | Go back or close the interface |
 | `Ctrl+C` | Close Model Profiles from any panel or nested screen |
 
-`Ctrl+N` opens the same creation form with the original name filled in. Edit it to a unique name before saving. The new profile copies the selected profile’s assignments without changing the active OMP settings.
+`Ctrl+N` opens the same creation form with the original name filled in. Edit it to a unique name before saving. The new profile copies the selected profile without changing the active OMP settings.
+
+Fallbacks appear as indented rows under their role, in retry order, like in `/models`. A newly selected fallback inherits the primary's reasoning effort by default; use `t` to set an explicit effort or return to inheritance. Edits change only the saved profile until you apply it.
+
+New profiles capture the global role fallback chains. Applying a profile updates primary assignments in the configured global or project layer and writes its role chains to **global** `retry.fallbackChains`, like `/models`. Model- and provider-specific rules and project overrides are left untouched. A profile that manages fallbacks replaces all global role chains, including clearing them when its list is empty. Older profiles without fallback data leave existing chains unchanged until you edit a fallback in that profile.
+
+Existing explicit empty chains for individual roles are preserved when captured. In OMP these can disable built-in fallbacks for that role; removing the last visible fallback clears the setting and restores OMP's default behavior.
 
 To change the shortcut, add this setting to the active OMP `config.yml`:
 
@@ -107,6 +111,8 @@ bun run typecheck  # builds first, then runs tsc --noEmit
 bun test
 ```
 
-`src/extension.js` is a committed build artifact and must be regenerated after any source change; do not edit it by hand. Since local development uses `omp plugin link .`, and the link resolves the manifest entrypoint `./src/extension.js`, rebuild and reload the extension after edits.
+`src/extension.js` is a committed build artifact and must be regenerated after any source change; do not edit it by hand. Local development uses `omp plugin link .`, which resolves the manifest entrypoint `./src/extension.js`. Rebuild and start a fresh OMP session after edits.
 
 The compiled entrypoint has been smoke-tested in OMP 18.13.1: opening `/profiles`, navigating roles, selecting models and reasoning effort, and role-scoped selection for the `image` and `speech` roles. The role metadata APIs used for that filtering exist from OMP 18.3.1, the declared minimum.
+
+Role fallback editing and application have been smoke-tested in OMP 18.3.1 and 19.0.1. On 19.0.1, the applied role chain is also visible in OMP's native `/models`.

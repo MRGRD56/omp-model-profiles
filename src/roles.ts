@@ -4,12 +4,16 @@ import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 /**
  * Ordered role ids for a profile's detail list: runtime-known roles first
  * (built-ins, `cycleOrder`, configured roles, model tags), then profile-only
- * roles that OMP does not know about yet. Never mirrors a role enum.
+ * roles from either assignment map. Never mirrors a role enum.
  */
-export function orderedRoleIds(settings: Settings, profileModels: Record<string, string>): string[] {
+export function orderedRoleIds(
+	settings: Settings,
+	profileModels: Record<string, string>,
+	profileFallbackChains?: Readonly<Record<string, readonly string[]>>,
+): string[] {
 	const ids = getKnownRoleIds(settings);
 	const seen = new Set(ids);
-	for (const role of Object.keys(profileModels)) {
+	for (const role of [...Object.keys(profileModels), ...Object.keys(profileFallbackChains ?? {})]) {
 		if (!seen.has(role)) {
 			seen.add(role);
 			ids.push(role);

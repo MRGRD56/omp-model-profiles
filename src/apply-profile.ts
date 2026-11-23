@@ -1,4 +1,5 @@
 import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { lookup, type AnySetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -48,13 +49,93 @@ export function snapshotLayerModelRoles(
 	return Object.fromEntries(entries);
 }
 
+const RETRY_FALLBACK_CHAINS_ID = "retry.fallbackChains";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function retryFallbackChainsSetting(): AnySetting {
+	const setting = lookup(RETRY_FALLBACK_CHAINS_ID);
+	if (!setting) throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not registered`);
+	if (setting.type !== "record") throw new Error(`Native setting ${RETRY_FALLBACK_CHAINS_ID} is not a record`);
+	return setting;
+}
+
+function rawGlobalFallbackChains(settings: Settings, setting: AnySetting): Record<string, unknown> {
+	let raw: unknown = settings.getGlobalSettings();
+	for (const segment of setting.segments) {
+		// Native settings tolerate malformed legacy values; profile browsing should as well.
+		if (!isRecord(raw)) return {};
+		raw = raw[segment];
+	}
+	return isRecord(raw) ? raw : {};
+}
+
+function roleFallbackChains(chains: Readonly<Record<string, unknown>>): Record<string, unknown> {
+	return Object.fromEntries(Object.entries(chains).filter(([key]) => !key.includes("/")));
+}
+
+function fallbackChainsEqual(
+	left: Readonly<Record<string, unknown>>,
+	right: Readonly<Record<string, unknown>>,
+): boolean {
+	const leftKeys = Object.keys(left);
+	const rightKeys = Object.keys(right);
+	if (leftKeys.length !== rightKeys.length) return false;
+	for (let i = 0; i < leftKeys.length; i++) {
+		if (leftKeys[i] !== rightKeys[i]) return false;
+		const leftChain = left[leftKeys[i]!];
+		const rightChain = right[rightKeys[i]!];
+		if (!Array.isArray(leftChain) || !Array.isArray(rightChain) || leftChain.length !== rightChain.length) {
+			return false;
+		}
+		if (!leftChain.every((selector, j) => selector === rightChain[j])) return false;
+	}
+	return true;
+}
+
+/** Exact valid role retry chains from the raw global settings layer. */
+export function snapshotRoleFallbackChains(settings: Settings): Record<string, string[]> {
+	const raw = rawGlobalFallbackChains(settings, retryFallbackChainsSetting());
+	const entries: Array<[string, string[]]> = [];
+	for (const [role, chain] of Object.entries(raw)) {
+		if (
+			role.length > 0 &&
+			!role.includes("/") &&
+			Array.isArray(chain) &&
+			chain.every(selector => typeof selector === "string" && selector.length > 0)
+		) {
+			entries.push([role, chain as string[]]);
+		}
+	}
+	return Object.fromEntries(entries);
+}
+
+interface PreparedRoleFallbackChains {
+	setting: AnySetting;
+	merged: Record<string, unknown>;
+}
+
+function prepareRoleFallbackChains(
+	settings: Settings,
+	profileChains: Readonly<Record<string, string[]>>,
+): PreparedRoleFallbackChains | undefined {
+	const setting = retryFallbackChainsSetting();
+	const current = rawGlobalFallbackChains(settings, setting);
+	const currentRoles = roleFallbackChains(current);
+	const nextRoles = roleFallbackChains(profileChains);
+	if (fallbackChainsEqual(currentRoles, nextRoles)) return undefined;
+	const unrelated = Object.entries(current).filter(([key]) => key.includes("/"));
+	return { setting, merged: Object.fromEntries([...unrelated, ...Object.entries(nextRoles)]) };
+}
 
 /**
  * Apply a profile as the complete role-assignment set for the configured
  * storage layer, then switch the live session to the effective default model.
  *
- * Any unresolved selector aborts the whole operation before a single mutation,
- * so a broken profile can never leave the settings half-applied.
+ * Any unavailable concrete selector aborts before a single mutation, so a
+ * broken profile can never leave the settings half-applied.
  */
 export async function applyProfile<M extends ModelRef = ModelRef>(
 	profile: ModelProfile,
@@ -64,18 +145,32 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 ): Promise<ApplyOutcome> {
 	const storage = cfgModelRoleStorage.get(settings);
 
-	const unavailable: string[] = [];
+	const unavailable = new Set<string>();
 	for (const [role, selector] of Object.entries(profile.models)) {
-		if (selector.length > 0 && !models.resolve(role, selector)) {
-			unavailable.push(role);
+		if (selector.length > 0 && !models.resolve(role, selector)) unavailable.add(role);
+	}
+	if (profile.fallbackChains !== undefined) {
+		for (const [role, chain] of Object.entries(profile.fallbackChains)) {
+			if (role.includes("/")) continue;
+			for (const selector of chain) {
+				const candidate = selector.trim();
+				if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
+					unavailable.add(role);
+				}
+			}
 		}
 	}
-	if (unavailable.length > 0) {
-		return { storage, ok: false, unavailableRoles: unavailable, switchedDefault: false };
+	if (unavailable.size > 0) {
+		return { storage, ok: false, unavailableRoles: [...unavailable], switchedDefault: false };
 	}
 
 	const roles = new Set(Object.keys(snapshotLayerModelRoles(settings, storage)));
 	for (const role of orderedRoleIds(settings, profile.models)) roles.add(role);
+
+	const fallbackUpdate = profile.fallbackChains === undefined
+		? undefined
+		: prepareRoleFallbackChains(settings, profile.fallbackChains);
+	if (fallbackUpdate) fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
 
 	if (storage === "global") {
 		for (const role of roles) {
@@ -129,16 +224,26 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 }
 
 /**
- * Whether `profile` currently matches the non-empty assignments of its target
- * layer (`global` or `project`). No `activeProfileId` is persisted, so manual
- * role edits never leave a stale "active" marker behind.
+ * Whether `profile` matches its primary role layer and, when managed, the
+ * global role fallback chains. No active marker is persisted, so manual edits
+ * are reflected immediately.
  */
-export function isProfileActive(profile: ModelProfile, target: Readonly<Record<string, string>>): boolean {
+export function isProfileActive(
+	profile: ModelProfile,
+	target: Readonly<Record<string, string>>,
+	targetFallbackChains: Readonly<Record<string, readonly string[]>>,
+): boolean {
 	const profileKeys = Object.keys(profile.models);
 	const targetKeys = Object.keys(target);
 	if (profileKeys.length !== targetKeys.length) return false;
 	for (const key of profileKeys) {
 		if (!Object.hasOwn(target, key) || profile.models[key] !== target[key]) return false;
+	}
+	if (
+		profile.fallbackChains !== undefined &&
+		!fallbackChainsEqual(profile.fallbackChains, targetFallbackChains)
+	) {
+		return false;
 	}
 	return true;
 }

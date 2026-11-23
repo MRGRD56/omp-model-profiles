@@ -13,6 +13,7 @@ export interface ModelProfile {
 	id: string;
 	name: string;
 	models: Record<string, string>;
+	fallbackChains?: Record<string, string[]>;
 	lastUsedAt?: number;
 }
 
@@ -61,6 +62,46 @@ function schemaError(message: string, filePath: string): ProfileStoreError {
 	return new ProfileStoreError("schema", message, filePath);
 }
 
+function defineOwn<T>(object: Record<string, T>, key: string, value: T): void {
+	Object.defineProperty(object, key, {
+		value,
+		enumerable: true,
+		writable: true,
+		configurable: true,
+	});
+}
+
+function validateFallbackChains(value: unknown, where: string, filePath: string): Record<string, string[]> {
+	if (!isPlainObject(value)) throw schemaError(`${where}.fallbackChains must be a mapping`, filePath);
+
+	const fallbackChains: Record<string, string[]> = {};
+	for (const [role, chain] of Object.entries(value)) {
+		if (role.length === 0 || role.includes("/")) {
+			throw schemaError(`${where}.fallbackChains contains an invalid role key "${role}"`, filePath);
+		}
+		if (!Array.isArray(chain)) {
+			throw schemaError(`${where}.fallbackChains["${role}"] must be an array`, filePath);
+		}
+		const selectors: string[] = [];
+		for (const selector of chain) {
+			if (typeof selector !== "string" || selector.length === 0) {
+				throw schemaError(`${where}.fallbackChains["${role}"] must contain non-empty selectors`, filePath);
+			}
+			selectors.push(selector);
+		}
+		defineOwn(fallbackChains, role, selectors);
+	}
+	return fallbackChains;
+}
+
+function cloneFallbackChains(fallbackChains: Record<string, string[]>): Record<string, string[]> {
+	const clone: Record<string, string[]> = {};
+	for (const [role, chain] of Object.entries(fallbackChains)) {
+		defineOwn(clone, role, [...chain]);
+	}
+	return clone;
+}
+
 function assertKnownKeys(object: Record<string, unknown>, allowed: readonly string[], where: string, filePath: string): void {
 	for (const key of Object.keys(object)) {
 		if (!allowed.includes(key)) {
@@ -85,9 +126,10 @@ function validateProfiles(data: unknown, filePath: string): ProfilesFile {
 	for (const [index, item] of data.profiles.entries()) {
 		const where = `profiles[${index}]`;
 		if (!isPlainObject(item)) throw schemaError(`${where} must be a mapping`, filePath);
-		assertKnownKeys(item, ["id", "name", "models", "lastUsedAt"], where, filePath);
+		assertKnownKeys(item, ["id", "name", "models", "fallbackChains", "lastUsedAt"], where, filePath);
 
-		const { id, name, models, lastUsedAt } = item;
+		const { id, name, models, fallbackChains, lastUsedAt } = item;
+		const hasFallbackChains = Object.hasOwn(item, "fallbackChains");
 		if (typeof id !== "string" || id.length === 0) {
 			throw schemaError(`${where}.id must be a non-empty string`, filePath);
 		}
@@ -118,18 +160,17 @@ function validateProfiles(data: unknown, filePath: string): ProfilesFile {
 			if (typeof selector !== "string" || selector.length === 0) {
 				throw schemaError(`${where}.models["${role}"] must be a non-empty string`, filePath);
 			}
-			Object.defineProperty(modelMap, role, {
-				value: selector,
-				enumerable: true,
-				writable: true,
-				configurable: true,
-			});
+			defineOwn(modelMap, role, selector);
 		}
+		const normalizedFallbackChains = hasFallbackChains
+			? validateFallbackChains(fallbackChains, where, filePath)
+			: undefined;
 
 		profiles.push({
 			id,
 			name: normalizedName,
 			models: modelMap,
+			...(normalizedFallbackChains === undefined ? {} : { fallbackChains: normalizedFallbackChains }),
 			...(normalizedLastUsedAt === undefined ? {} : { lastUsedAt: normalizedLastUsedAt }),
 		});
 	}
@@ -195,7 +236,11 @@ export class ProfileStore {
 		return this.#current.profiles;
 	}
 
-	async create(snapshot: Record<string, string>, name?: string): Promise<ModelProfile> {
+	async create(
+		snapshot: Record<string, string>,
+		name?: string,
+		fallbackChains?: Record<string, readonly string[]>,
+	): Promise<ModelProfile> {
 		this.#assertLoaded();
 		const next = this.#clone();
 		const trimmed = name?.trim();
@@ -208,6 +253,9 @@ export class ProfileStore {
 			id: crypto.randomUUID(),
 			name: finalName,
 			models: { ...snapshot },
+			...(fallbackChains === undefined
+				? {}
+				: { fallbackChains: validateFallbackChains(fallbackChains, "new profile", this.filePath) }),
 		};
 		next.profiles.push(profile);
 		await this.#persist(validateProfiles(next, this.filePath));
@@ -243,14 +291,34 @@ export class ProfileStore {
 			delete profile.models[role];
 		} else {
 			if (selector.length === 0) throw schemaError("Selector must not be empty", this.filePath);
-			Object.defineProperty(profile.models, role, {
-				value: selector,
-				enumerable: true,
-				writable: true,
-				configurable: true,
-			});
+			defineOwn(profile.models, role, selector);
 		}
 
+		await this.#persist(validateProfiles(next, this.filePath));
+		return profile;
+	}
+
+	async setFallbackChain(id: string, role: string, chain: readonly string[]): Promise<ModelProfile> {
+		this.#assertLoaded();
+		if (role.length === 0 || role.includes("/")) {
+			throw schemaError("Fallback role must be non-empty and contain no slash", this.filePath);
+		}
+		if (!Array.isArray(chain)) throw schemaError("Fallback chain must be an array", this.filePath);
+		for (const selector of chain) {
+			if (typeof selector !== "string" || selector.length === 0) {
+				throw schemaError("Fallback chain must contain non-empty selectors", this.filePath);
+			}
+		}
+
+		const next = this.#clone();
+		const profile = next.profiles.find(candidate => candidate.id === id);
+		if (!profile) throw new ProfileStoreError("io", `Profile not found: ${id}`, this.filePath);
+		profile.fallbackChains ??= {};
+		if (chain.length === 0) {
+			delete profile.fallbackChains[role];
+		} else {
+			defineOwn(profile.fallbackChains, role, [...chain]);
+		}
 		await this.#persist(validateProfiles(next, this.filePath));
 		return profile;
 	}
@@ -294,6 +362,9 @@ export class ProfileStore {
 				id: profile.id,
 				name: profile.name,
 				models: { ...profile.models },
+				...(profile.fallbackChains === undefined
+					? {}
+					: { fallbackChains: cloneFallbackChains(profile.fallbackChains) }),
 				...(profile.lastUsedAt === undefined ? {} : { lastUsedAt: profile.lastUsedAt }),
 			})),
 		};

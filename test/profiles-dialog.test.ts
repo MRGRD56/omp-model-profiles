@@ -609,6 +609,42 @@ describe("ProfilesDialog", () => {
 		expect(store.profiles[0]?.models.image).toBe("provider-c/image-2");
 	});
 
+	test("shows fallbacks in retry order and edits reasoning without changing the model", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({ default: "provider-b/model-1:hi" }, "Work", {
+			default: ["provider-a/model-1:high", "provider-a/model-2"],
+		});
+		const settings = testSettings();
+		const dialog = new ProfilesDialog(tui, theme, {
+			store,
+			settings,
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\t");
+		const before = dialog.render(120).join("\n");
+		expect(before).toMatch(/provider-b\/model-1:hi[^\n]*\n[^\n]*-> provider-a\/model-1:high[^\n]*\n[^\n]*-> provider-a\/model-2/);
+		await dialog.processInput("t");
+		const effort = dialog.render(120).join("\n");
+		expect(effort).toContain("Deep reasoning");
+		expect(effort).not.toMatch(/\btokens?\b/i);
+		await dialog.processInput("\x1b[A");
+		await dialog.processInput("\n");
+		expect(store.profiles[0]?.models.default).toBe("provider-b/model-1:medium");
+
+		await dialog.processInput("\x1b[B");
+		await dialog.processInput("]");
+		await dialog.processInput("t");
+		expect(dialog.render(120).join("\n")).toContain("Inherit the primary model's reasoning effort");
+		await dialog.processInput("\x1b");
+		await dialog.processInput("x");
+		expect(store.profiles[0]?.fallbackChains?.default).toEqual(["provider-a/model-2"]);
+		expect(settings.getModelRole("default")).toBeUndefined();
+	});
+
 	test("Ctrl+C closes from every nested screen", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();

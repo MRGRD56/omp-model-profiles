@@ -14,7 +14,7 @@ import {
 	type ThemeColor,
 	type TUI,
 } from "@oh-my-pi/pi-tui";
-import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { parseModelString, splitUpstreamRouting } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import {
 	buildBrowserItems,
@@ -26,7 +26,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent";
 import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
-import { applyProfile, isProfileActive, snapshotLayerModelRoles, type ApplySession } from "./apply-profile";
+import {
+	applyProfile,
+	isProfileActive,
+	snapshotLayerModelRoles,
+	snapshotRoleFallbackChains,
+	type ApplySession,
+} from "./apply-profile";
 import type { RoleModelCatalog } from "./model-catalog";
 import type { ModelProfile, ProfileStore } from "./profile-store";
 import { nextFreeName } from "./profile-store";
@@ -34,10 +40,23 @@ import { orderedRoleIds, roleDisplayName, roleTag, snapshotModelRoles } from "./
 
 const WIDE_MIN_COLUMNS = 72;
 const DEFAULT_EFFORT_VALUE = "__default_effort__";
+const OFF_EFFORT_VALUE = "__off_effort__";
 const CREATE_VALUE = "__create__";
 
 type PickerModel = ModelBrowserItem["model"];
 type PickerEffort = NonNullable<PickerModel["thinking"]>["efforts"][number];
+type EffortPickerKind = "primary-picker" | "primary-direct" | "fallback-direct";
+type DetailRow =
+	| { kind: "role"; role: string }
+	| { kind: "fallback"; role: string; index: number };
+
+function isWildcardSelector(selector: string): boolean {
+	return selector.includes("*") || selector.includes("?");
+}
+
+function cleanEffortDescription(description: string): string {
+	return description.replace(/\s*\([^)]*\btokens?\b[^)]*\)/i, "").trim();
+}
 
 export interface ProfilesDialogDeps<M extends PickerModel = PickerModel> {
 	store: ProfileStore;
@@ -208,6 +227,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	#sidebarIndex = 0;
 	#profileOrder: string[] = [];
 	#selectedRole: string | undefined;
+	#selectedFallback: { role: string; index: number } | undefined;
 	#busy = false;
 	#busyLabel = "";
 	#error: string | undefined;
@@ -215,6 +235,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	#pending: Promise<unknown> | null = null;
 
 	#detailList: SelectList;
+	#detailRows: DetailRow[] = [];
 
 	#renameInput = new Input();
 	#renameError: string | undefined;
@@ -223,17 +244,20 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	#createInput = new Input();
 	#createError: string | undefined;
 	#createSuggestedName: string | undefined;
-	#createSourceModels: ModelProfile["models"] | undefined;
+	#createSourceProfile: ModelProfile | undefined;
 
 	#deleteProfileId: string | undefined;
 
 	#pickProfileId: string | undefined;
 	#pickRole: string | undefined;
 	#pickModelBrowser: ModelBrowser | undefined;
+	#pickEffortList: SelectList | undefined;
 	#pickOriginalSelector: string | undefined;
 	#pickResolvedSelector: string | undefined;
-	#pickEffortList: SelectList | undefined;
 	#pickPendingModelSelector: string | undefined;
+	#pickFallbackIndex: number | null | undefined;
+	#effortPickerKind: EffortPickerKind | undefined;
+	#effortReturnMode: "browse" | "pick-model" = "pick-model";
 
 	#disposed = false;
 	#terminalTooSmall = false;
@@ -254,8 +278,11 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#createInput.onEscape = () => this.#cancelCreate();
 
 		this.#detailList = this.#emptyList();
-		const target = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
-		const activeIndex = this.#orderedProfiles.findIndex(profile => isProfileActive(profile, target));
+		const targetPrimary = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
+		const targetFallback = snapshotRoleFallbackChains(this.#deps.settings);
+		const activeIndex = this.#orderedProfiles.findIndex(profile =>
+			isProfileActive(profile, targetPrimary, targetFallback),
+		);
 		if (activeIndex >= 0) this.#sidebarIndex = activeIndex;
 		this.#normalizeSidebar();
 	}
@@ -330,6 +357,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			filteredProfileNames: this.#filteredProfiles.map(p => p.name),
 			selectedProfile: profile?.name ?? null,
 			selectedRole: this.#selectedRole ?? null,
+			selectedFallback: this.#selectedFallback ?? null,
 			roles: this.#currentRoles,
 			renameValue: this.#renameInput.getValue(),
 			renameError: this.#renameError ?? null,
@@ -416,13 +444,22 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			? orderedProfiles.filter(profile => profile.name.toLowerCase().includes(query))
 			: orderedProfiles;
 		const profile = profiles[this.#sidebarIndex];
-		const roles = profile ? orderedRoleIds(this.#deps.settings, profile.models) : [];
-		const target = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
+		const roles = profile
+			? orderedRoleIds(this.#deps.settings, profile.models, profile.fallbackChains)
+			: [];
+		const targetPrimary = snapshotLayerModelRoles(this.#deps.settings, this.#storage());
+		const targetFallback = snapshotRoleFallbackChains(this.#deps.settings);
 		const out: string[] = [];
 
 		if (wide) {
 			const sidebarWidth = this.#sidebarWidth(width);
-			const sidebar = this.#renderSidebarWindow(sidebarWidth, bodyRows, profiles, target);
+			const sidebar = this.#renderSidebarWindow(
+				sidebarWidth,
+				bodyRows,
+				profiles,
+				targetPrimary,
+				targetFallback,
+			);
 			const detail = this.#renderDetailWindow(splitBodyWidth(width, sidebarWidth), bodyRows, profile, roles);
 			out.push(topBorderSplit(this.#theme, width, this.#title(profile), sidebarWidth));
 			for (let i = 0; i < bodyRows; i++) {
@@ -433,7 +470,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			const inner = Math.max(1, width - 4);
 			const lines =
 				this.#panel === "profiles"
-					? this.#renderSidebarWindow(inner, bodyRows, profiles, target)
+					? this.#renderSidebarWindow(inner, bodyRows, profiles, targetPrimary, targetFallback)
 					: this.#renderDetailWindow(inner, bodyRows, profile, roles);
 			out.push(topBorder(this.#theme, width, this.#title(profile)));
 			for (let i = 0; i < bodyRows; i++) out.push(row(this.#theme, lines[i] ?? "", width));
@@ -461,7 +498,8 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		inner: number,
 		rows: number,
 		profiles: readonly ModelProfile[],
-		target: Readonly<Record<string, string>>,
+		targetPrimary: Readonly<Record<string, string>>,
+		targetFallback: Readonly<Record<string, readonly string[]>>,
 	): string[] {
 		const profileCount = profiles.length;
 		const totalRows = this.#sidebarVisualRows(profileCount);
@@ -482,7 +520,8 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 							inner,
 							visualRow === this.#sidebarIndex,
 							focused,
-							target,
+							targetPrimary,
+							targetFallback,
 						),
 					);
 				}
@@ -503,14 +542,15 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		width: number,
 		selected: boolean,
 		focused: boolean,
-		target: Readonly<Record<string, string>>,
+		targetPrimary: Readonly<Record<string, string>>,
+		targetFallback: Readonly<Record<string, readonly string[]>>,
 	): string {
 		const cursorGlyph = this.#theme.nav.cursor || ">";
 		const activeGlyph = this.#theme.status.success || "✓";
 		const cursorWidth = Math.max(1, visibleWidth(cursorGlyph));
 		const activeWidth = Math.max(1, visibleWidth(activeGlyph));
 		const focusedSelection = selected && focused;
-		const active = isProfileActive(profile, target);
+		const active = isProfileActive(profile, targetPrimary, targetFallback);
 		const badge = "ACTIVE";
 		const showBadge = active && width >= cursorWidth + activeWidth + visibleWidth(badge) + 6;
 		const prefixWidth = cursorWidth + activeWidth + 2;
@@ -599,11 +639,15 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			case "confirm-delete":
 				return "Enter delete · Esc cancel · Ctrl+C close";
 			case "pick-model":
-				return "↑/↓ models · Enter assign · type to search · Delete Auto · Esc back · Ctrl+C close";
+				return this.#pickFallbackIndex === undefined
+					? "↑/↓ models · Enter assign · type to search · Delete Auto · Esc back · Ctrl+C close"
+					: `↑/↓ models · Enter ${this.#pickFallbackIndex === null ? "add" : "replace"} fallback · type to search · Esc back · Ctrl+C close`;
 			case "pick-effort":
-				return "↑/↓ effort · Enter assign · Esc models · Ctrl+C close";
+				return `↑/↓ effort · Enter save · Esc ${this.#effortReturnMode === "pick-model" ? "models" : "details"} · Ctrl+C close`;
 			case "browse":
-				if (this.#panel === "details") return "Enter pick · n create · ^n clone · Tab profiles · Esc close · Ctrl+C close";
+				if (this.#panel === "details") {
+					return "Enter pick/replace · f add fallback · t effort · x/Del/Backspace remove · [ ]/Shift+↑↓ reorder · Tab profiles · Esc close";
+				}
 				if (!hasProfile) return "Enter create · / search · Esc close · Ctrl+C close";
 				return "Enter apply · n create · ^n clone · e rename · d delete · / search · Tab details · Esc/Ctrl+C close";
 		}
@@ -660,7 +704,13 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		const role = this.#pickRole ?? "";
 		const inner = Math.max(1, width - 4);
 		const out: string[] = [];
-		out.push(topBorder(this.#theme, width, `Pick Model · ${roleDisplayName(role, this.#deps.settings)}`));
+		const action =
+			this.#pickFallbackIndex === null
+				? "Add Fallback"
+				: this.#pickFallbackIndex === undefined
+					? "Pick Model"
+					: "Replace Fallback";
+		out.push(topBorder(this.#theme, width, `${action} · ${roleDisplayName(role, this.#deps.settings)}`));
 
 		const status = this.#pickModelStatus();
 		out.push(row(this.#theme, this.#theme.fg(status.color, ` ${status.text}`), width));
@@ -705,11 +755,23 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	#pickModelStatus(): StatusText {
 		if (this.#busy) return { text: this.#busyLabel, color: "accent" };
 		if (this.#error) return { text: this.#error, color: "error" };
-		if (!this.#pickOriginalSelector) return { text: "Current assignment: Auto", color: "muted" };
-		if (!this.#pickResolvedSelector) {
-			return { text: `Saved selector is not currently available: ${this.#pickOriginalSelector}`, color: "warning" };
+		const fallback = this.#pickFallbackIndex !== undefined;
+		if (!this.#pickOriginalSelector) {
+			return {
+				text: fallback ? "Choose a model to add to the fallback chain" : "Current assignment: Auto",
+				color: "muted",
+			};
 		}
-		return { text: `Current assignment: ${this.#pickOriginalSelector}`, color: "muted" };
+		if (!this.#pickResolvedSelector) {
+			return {
+				text: `${fallback ? "Saved fallback" : "Saved selector"} is not currently available: ${this.#pickOriginalSelector}`,
+				color: "warning",
+			};
+		}
+		return {
+			text: `${fallback ? "Current fallback" : "Current assignment"}: ${this.#pickOriginalSelector}`,
+			color: "muted",
+		};
 	}
 
 	// ────────────────────────────────────────────────────────────────────────
@@ -734,6 +796,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		if (nextIndex === undefined) return false;
 		if (nextIndex !== this.#sidebarIndex) {
 			this.#sidebarIndex = nextIndex;
+			this.#selectedFallback = undefined;
 			this.#selectRoleForProfile();
 			this.#rebuildDetailList();
 			this.#tui.requestRender();
@@ -802,7 +865,35 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			return;
 		}
 		if (this.#panel === "profiles") this.#handleSidebarNavigation(data);
-		else this.#detailList.handleInput(data);
+		else if (!(await this.#handleDetailAction(data))) this.#detailList.handleInput(data);
+	}
+	async #handleDetailAction(data: string): Promise<boolean> {
+		const role = this.#selectedRole;
+		const printable = extractPrintableText(data);
+		if (role && printable === "f") {
+			this.#openPickModel(role, null);
+			return true;
+		}
+		if (role && printable === "t") {
+			this.#openEffortForSelectedRow();
+			return true;
+		}
+
+		const fallback = this.#selectedFallback;
+		if (!fallback) return false;
+		if (data === "[" || matchesKey(data, "shift+up")) {
+			await this.#moveFallback(fallback.role, fallback.index, -1);
+			return true;
+		}
+		if (data === "]" || matchesKey(data, "shift+down")) {
+			await this.#moveFallback(fallback.role, fallback.index, 1);
+			return true;
+		}
+		if (printable === "x" || matchesKey(data, "backspace") || matchesKey(data, "delete")) {
+			await this.#removeFallback(fallback.role, fallback.index);
+			return true;
+		}
+		return false;
 	}
 
 	#handleSearchInput(data: string): void {
@@ -863,7 +954,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	}
 
 	#beginCreate(source?: ModelProfile): void {
-		this.#createSourceModels = source?.models;
+		this.#createSourceProfile = source;
 		this.#createSuggestedName = source ? undefined : nextFreeName(this.#deps.store.profiles);
 		this.#createError = undefined;
 		this.#createInput.setValue(source?.name ?? "");
@@ -879,7 +970,12 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		}
 		const profile = await this.#runAction(
 			"Saving…",
-			() => this.#deps.store.create(this.#createSourceModels ?? snapshotModelRoles(this.#deps.settings), name),
+			() => {
+				const source = this.#createSourceProfile;
+				const models = source?.models ?? snapshotModelRoles(this.#deps.settings);
+				const fallbackChains = source ? source.fallbackChains : snapshotRoleFallbackChains(this.#deps.settings);
+				return this.#deps.store.create(models, name, fallbackChains);
+			},
 			error => {
 				this.#createError = error.message;
 			},
@@ -889,10 +985,11 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#createInput.focused = false;
 		this.#createError = undefined;
 		this.#createSuggestedName = undefined;
-		this.#createSourceModels = undefined;
+		this.#createSourceProfile = undefined;
 		this.#mode = "browse";
 		this.#notice = `Created ${profile.name}`;
 		this.#selectedRole = undefined;
+		this.#selectedFallback = undefined;
 		this.#normalizeSidebar(profile.id);
 	}
 
@@ -900,7 +997,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#createInput.focused = false;
 		this.#createError = undefined;
 		this.#createSuggestedName = undefined;
-		this.#createSourceModels = undefined;
+		this.#createSourceProfile = undefined;
 		this.#mode = "browse";
 	}
 
@@ -982,11 +1079,12 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#normalizeSidebar();
 	}
 
-	#openPickModel(role: string): void {
+	#openPickModel(role: string, fallbackIndex?: number | null): void {
 		const profile = this.#currentProfile;
 		if (!profile) return;
 		this.#pickProfileId = profile.id;
 		this.#pickRole = role;
+		this.#pickFallbackIndex = fallbackIndex;
 		this.#error = undefined;
 		this.#notice = undefined;
 
@@ -994,14 +1092,24 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		const items = buildBrowserItems(models);
 		sortModelItems(items);
 
-		const currentSelector = profile.models[role];
-		const currentModel = currentSelector ? this.#deps.models.resolve(role, currentSelector) : undefined;
+		const currentSelector =
+			fallbackIndex === undefined
+				? profile.models[role]
+				: fallbackIndex === null
+					? undefined
+					: profile.fallbackChains?.[role]?.[fallbackIndex];
+		const currentModel =
+			currentSelector && !isWildcardSelector(currentSelector)
+				? this.#deps.models.resolve(role, currentSelector)
+				: undefined;
 		const currentBaseSelector = currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined;
-		const resolvedSelector = currentBaseSelector && items.some(item => item.selector === currentBaseSelector)
-			? currentBaseSelector
-			: undefined;
+		const resolvedSelector =
+			currentBaseSelector && items.some(item => item.selector === currentBaseSelector)
+				? currentBaseSelector
+				: undefined;
 		this.#pickOriginalSelector = currentSelector;
 		this.#pickResolvedSelector = resolvedSelector;
+		this.#pickPendingModelSelector = undefined;
 
 		const browser = new ModelBrowser(createModelBrowserSource(this.#deps.settings), {
 			showProvider: true,
@@ -1021,7 +1129,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	#handlePickModelInput(data: string): void {
 		const browser = this.#pickModelBrowser;
 		if (!browser) return;
-		if (browser.query.length === 0 && matchesKey(data, "delete")) {
+		if (this.#pickFallbackIndex === undefined && browser.query.length === 0 && matchesKey(data, "delete")) {
 			void this.#savePickedSelector(undefined);
 			return;
 		}
@@ -1029,58 +1137,170 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 	}
 
 	#choosePickModel(item: ModelBrowserItem): void {
+		if (this.#pickFallbackIndex !== undefined) {
+			void this.#savePickedSelector(item.selector);
+			return;
+		}
 		const efforts = item.model.reasoning ? (item.model.thinking?.efforts ?? []) : [];
 		if (efforts.length === 0) {
 			void this.#savePickedSelector(item.selector);
 			return;
 		}
-		this.#openEffortPicker(item, efforts);
+		this.#openEffortPicker(item, efforts, "primary-picker");
 	}
 
-	#openEffortPicker(item: ModelBrowserItem, efforts: readonly PickerEffort[]): void {
-		this.#pickPendingModelSelector = item.selector;
+	#openEffortPicker(
+		item: ModelBrowserItem,
+		efforts: readonly PickerEffort[],
+		kind: EffortPickerKind,
+	): void {
+		this.#effortPickerKind = kind;
+		this.#pickPendingModelSelector ??= item.selector;
 		const selectItems: SelectItem[] = [
 			{
 				value: DEFAULT_EFFORT_VALUE,
-				label: "default",
-				description: "Use the model default (no explicit effort suffix)",
+				label: kind === "fallback-direct" ? "inherit" : "default",
+				description:
+					kind === "fallback-direct"
+						? "Inherit the primary model's reasoning effort"
+						: "Use the model default (no explicit effort suffix)",
 			},
+			...(kind === "primary-direct" || kind === "fallback-direct"
+				? [
+						{
+							value: OFF_EFFORT_VALUE,
+							label: "off",
+							description: "No reasoning",
+						},
+					]
+				: []),
 			...efforts.map(effort => {
 				const metadata = getThinkingLevelMetadata(effort);
-				return { value: effort, label: metadata.label, description: metadata.description };
+				return {
+					value: effort,
+					label: metadata.label,
+					description: cleanEffortDescription(metadata.description),
+				};
 			}),
 		];
 		const list = new SelectList(selectItems, selectItems.length, this.#focusedSelectListTheme, {
 			overflowSearch: false,
 		});
 
-		let selectedEffort = item.model.thinking?.defaultLevel;
-		if (item.selector === this.#pickResolvedSelector && this.#pickOriginalSelector) {
-			const parsed = parseModelString(this.#pickOriginalSelector, {
-				allowMaxSuffix: true,
-				isLiteralModelId: (provider, id) => provider === item.model.provider && id === item.model.id,
-			});
-			selectedEffort = efforts.find(effort => effort === parsed?.thinkingLevel) ?? selectedEffort;
+		let selectedValue: string = DEFAULT_EFFORT_VALUE;
+		if (kind === "primary-picker") {
+			selectedValue = item.model.thinking?.defaultLevel ?? DEFAULT_EFFORT_VALUE;
 		}
-		const selectedIndex = selectedEffort
-			? selectItems.findIndex(selectItem => selectItem.value === selectedEffort)
-			: 0;
+		if (item.selector === this.#pickResolvedSelector && this.#pickOriginalSelector) {
+			const level = this.#selectorThinkingLevel(this.#pickOriginalSelector, item);
+			if (level === "off" && (kind === "primary-direct" || kind === "fallback-direct")) {
+				selectedValue = OFF_EFFORT_VALUE;
+			} else if (level && efforts.some(effort => effort === level)) {
+				selectedValue = level;
+			} else if (kind === "primary-direct" || kind === "fallback-direct") {
+				selectedValue = DEFAULT_EFFORT_VALUE;
+			}
+		}
+		const selectedIndex = selectItems.findIndex(selectItem => selectItem.value === selectedValue);
 		list.setSelectedIndex(selectedIndex >= 0 ? selectedIndex : 0);
 		list.onSelect = selectItem => void this.#commitPickEffort(selectItem.value);
 		list.onCancel = () => {
 			this.#pickEffortList = undefined;
+			this.#effortPickerKind = undefined;
 			this.#pickPendingModelSelector = undefined;
-			this.#mode = "pick-model";
+			if (this.#effortReturnMode === "pick-model") {
+				this.#mode = "pick-model";
+			} else {
+				this.#closePickModel();
+			}
 			this.#tui.requestRender();
 		};
 		this.#pickEffortList = list;
 		this.#mode = "pick-effort";
 	}
 
+	#selectorThinkingLevel(selector: string, item: ModelBrowserItem): string | undefined {
+		if (`${item.model.provider}/${item.model.id}`.toLowerCase() === selector.toLowerCase()) return undefined;
+		const options = {
+			allowMaxSuffix: true,
+			allowAutoAlias: true,
+			isLiteralModelId: (provider: string, id: string) =>
+				provider.toLowerCase() === item.model.provider.toLowerCase() &&
+				id.toLowerCase() === item.model.id.toLowerCase(),
+		};
+		const direct = parseModelString(selector, options);
+		if (
+			direct &&
+			direct.provider.toLowerCase() === item.model.provider.toLowerCase() &&
+			direct.id.toLowerCase() === item.model.id.toLowerCase()
+		) {
+			return direct.thinkingLevel;
+		}
+		const routed = splitUpstreamRouting(selector);
+		if (!routed) return undefined;
+		const parsed = parseModelString(routed.base, options);
+		if (
+			!parsed ||
+			parsed.provider.toLowerCase() !== item.model.provider.toLowerCase() ||
+			parsed.id.toLowerCase() !== item.model.id.toLowerCase()
+		) {
+			return undefined;
+		}
+		return parsed.thinkingLevel;
+	}
+
+	#selectorBase(selector: string, item: ModelBrowserItem): string {
+		if (!this.#selectorThinkingLevel(selector, item)) return selector;
+		const colon = selector.lastIndexOf(":");
+		return colon > selector.indexOf("/") ? selector.slice(0, colon) : selector;
+	}
+
+	#openEffortForSelectedRow(): void {
+		const profile = this.#currentProfile;
+		const role = this.#selectedRole;
+		if (!profile || !role) return;
+		const fallbackIndex =
+			this.#selectedFallback?.role === role ? this.#selectedFallback.index : undefined;
+		const selector =
+			fallbackIndex === undefined
+				? profile.models[role]
+				: profile.fallbackChains?.[role]?.[fallbackIndex];
+		if (!selector || isWildcardSelector(selector)) return;
+		const model = this.#deps.models.resolve(role, selector);
+		if (!model?.reasoning) return;
+		if (
+			!this.#deps.models
+				.list(role)
+				.some(candidate => candidate.provider === model.provider && candidate.id === model.id)
+		) {
+			return;
+		}
+		const item = buildBrowserItems([model])[0];
+		if (!item) return;
+
+		this.#pickProfileId = profile.id;
+		this.#pickRole = role;
+		this.#pickFallbackIndex = fallbackIndex;
+		this.#pickModelBrowser = undefined;
+		this.#pickOriginalSelector = selector;
+		this.#pickResolvedSelector = item.selector;
+		this.#pickPendingModelSelector = this.#selectorBase(selector, item);
+		this.#effortReturnMode = "browse";
+		this.#error = undefined;
+		this.#notice = undefined;
+		this.#openEffortPicker(
+			item,
+			model.thinking?.efforts ?? [],
+			fallbackIndex === undefined ? "primary-direct" : "fallback-direct",
+		);
+	}
+
 	async #commitPickEffort(effort: string): Promise<void> {
 		const modelSelector = this.#pickPendingModelSelector;
 		if (!modelSelector) return;
-		const selector = effort === DEFAULT_EFFORT_VALUE ? modelSelector : `${modelSelector}:${effort}`;
+		let selector = modelSelector;
+		if (effort === OFF_EFFORT_VALUE) selector = `${modelSelector}:off`;
+		else if (effort !== DEFAULT_EFFORT_VALUE) selector = `${modelSelector}:${effort}`;
 		await this.#savePickedSelector(selector);
 	}
 
@@ -1088,12 +1308,88 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		const profileId = this.#pickProfileId;
 		const role = this.#pickRole;
 		if (!profileId || !role) return;
-		const profile = await this.#runAction("Saving…", () => this.#deps.store.setModel(profileId, role, selector));
-		if (!profile) return;
+		const fallbackIndex = this.#pickFallbackIndex;
+		if (fallbackIndex !== undefined) {
+			if (selector === undefined) return;
+			const profile = this.#profileById(profileId);
+			if (!profile) return;
+			const chain = [...(profile.fallbackChains?.[role] ?? [])];
+			let selectedIndex: number;
+			if (fallbackIndex === null) {
+				const existingIndex = chain.indexOf(selector);
+				if (existingIndex >= 0) {
+					this.#closePickModel();
+					this.#selectedRole = role;
+					this.#selectedFallback = { role, index: existingIndex };
+					this.#normalizeSidebar(profileId);
+					return;
+				}
+				chain.push(selector);
+				selectedIndex = chain.length - 1;
+			} else {
+				if (fallbackIndex >= chain.length) return;
+				chain[fallbackIndex] = selector;
+				for (let index = chain.length - 1; index >= 0; index--) {
+					if (index !== fallbackIndex && chain[index] === selector) chain.splice(index, 1);
+				}
+				selectedIndex = chain.indexOf(selector);
+			}
+			const updated = await this.#runAction(
+				"Saving…",
+				() => this.#deps.store.setFallbackChain(profileId, role, chain),
+			);
+			if (!updated) return;
+			this.#closePickModel();
+			this.#selectedRole = role;
+			this.#selectedFallback = { role, index: selectedIndex };
+			this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)} fallbacks`;
+			this.#normalizeSidebar(updated.id);
+			return;
+		}
+
+		const updated = await this.#runAction("Saving…", () => this.#deps.store.setModel(profileId, role, selector));
+		if (!updated) return;
 		this.#closePickModel();
 		this.#selectedRole = role;
+		this.#selectedFallback = undefined;
 		this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)}`;
-		this.#normalizeSidebar(profile.id);
+		this.#normalizeSidebar(updated.id);
+	}
+
+	async #removeFallback(role: string, index: number): Promise<void> {
+		const profile = this.#currentProfile;
+		if (!profile) return;
+		const chain = [...(profile.fallbackChains?.[role] ?? [])];
+		if (index >= chain.length) return;
+		chain.splice(index, 1);
+		const nextIndex = chain.length > 0 ? Math.min(index, chain.length - 1) : undefined;
+		const updated = await this.#runAction(
+			"Saving…",
+			() => this.#deps.store.setFallbackChain(profile.id, role, chain),
+		);
+		if (!updated) return;
+		this.#selectedRole = role;
+		this.#selectedFallback = nextIndex === undefined ? undefined : { role, index: nextIndex };
+		this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)} fallbacks`;
+		this.#normalizeSidebar(updated.id);
+	}
+
+	async #moveFallback(role: string, index: number, delta: -1 | 1): Promise<void> {
+		const profile = this.#currentProfile;
+		if (!profile) return;
+		const chain = [...(profile.fallbackChains?.[role] ?? [])];
+		const target = index + delta;
+		if (index < 0 || index >= chain.length || target < 0 || target >= chain.length) return;
+		[chain[index], chain[target]] = [chain[target]!, chain[index]!];
+		const updated = await this.#runAction(
+			"Saving…",
+			() => this.#deps.store.setFallbackChain(profile.id, role, chain),
+		);
+		if (!updated) return;
+		this.#selectedRole = role;
+		this.#selectedFallback = { role, index: target };
+		this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)} fallbacks`;
+		this.#normalizeSidebar(updated.id);
 	}
 
 	#closePickModel(): void {
@@ -1104,6 +1400,9 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		this.#pickEffortList = undefined;
 		this.#pickPendingModelSelector = undefined;
 		this.#pickResolvedSelector = undefined;
+		this.#pickFallbackIndex = undefined;
+		this.#effortPickerKind = undefined;
+		this.#effortReturnMode = "pick-model";
 		this.#mode = "browse";
 		this.#tui.requestRender();
 	}
@@ -1122,12 +1421,26 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 
 	#rebuildDetailList(): void {
 		const profile = this.#currentProfile;
-		const roles = this.#currentRoles;
-		const items: SelectItem[] = roles.map(role => ({
-			value: role,
-			label: roleTag(role, this.#deps.settings) ?? role,
-			description: this.#roleDescription(profile, role),
-		}));
+		const rows: DetailRow[] = [];
+		const items: SelectItem[] = [];
+		const fallbackMarker = this.#theme.getSymbolPreset() === "ascii" ? "->" : "↳";
+		for (const role of this.#currentRoles) {
+			const roleRow: DetailRow = { kind: "role", role };
+			rows.push(roleRow);
+			items.push({
+				value: String(items.length),
+				label: roleTag(role, this.#deps.settings) ?? role,
+				description: this.#roleDescription(profile, role),
+			});
+			for (const [index, selector] of (profile?.fallbackChains?.[role] ?? []).entries()) {
+				rows.push({ kind: "fallback", role, index });
+				items.push({
+					value: String(items.length),
+					label: `  ${fallbackMarker} ${selector}`,
+				});
+			}
+		}
+		this.#detailRows = rows;
 
 		const list = new SelectList(
 			items,
@@ -1135,12 +1448,16 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 			this.#panel === "details" ? this.#focusedSelectListTheme : this.#unfocusedSelectListTheme,
 			{ overflowSearch: false },
 		);
-		if (items.length > 0) list.setSelectedIndex(clamp(this.#rolesIndex(), 0, items.length - 1));
+		if (items.length > 0) list.setSelectedIndex(clamp(this.#detailRowIndex(), 0, items.length - 1));
 		list.onSelectionChange = item => {
-			this.#selectedRole = item.value;
+			this.#selectDetailRow(item.value);
 			this.#tui.requestRender();
 		};
-		list.onSelect = item => void this.#openPickModel(item.value);
+		list.onSelect = item => {
+			const row = this.#detailRows[Number(item.value)];
+			if (row?.kind === "fallback") this.#openPickModel(row.role, row.index);
+			else if (row) this.#openPickModel(row.role);
+		};
 		this.#detailList = list;
 	}
 
@@ -1238,15 +1555,28 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 
 	get #currentRoles(): string[] {
 		const profile = this.#currentProfile;
-		return profile ? orderedRoleIds(this.#deps.settings, profile.models) : [];
+		return profile ? orderedRoleIds(this.#deps.settings, profile.models, profile.fallbackChains) : [];
 	}
 
-	#rolesIndex(): number {
-		const roles = this.#currentRoles;
-		if (roles.length === 0) return 0;
-		if (!this.#selectedRole) return 0;
-		const index = roles.indexOf(this.#selectedRole);
-		return index === -1 ? 0 : index;
+	#detailRowIndex(): number {
+		if (this.#selectedFallback) {
+			const index = this.#detailRows.findIndex(
+				row =>
+					row.kind === "fallback" &&
+					row.role === this.#selectedFallback?.role &&
+					row.index === this.#selectedFallback.index,
+			);
+			if (index >= 0) return index;
+		}
+		const index = this.#detailRows.findIndex(row => row.kind === "role" && row.role === this.#selectedRole);
+		return index >= 0 ? index : 0;
+	}
+
+	#selectDetailRow(value: string): void {
+		const row = this.#detailRows[Number(value)];
+		if (!row) return;
+		this.#selectedRole = row.role;
+		this.#selectedFallback = row.kind === "fallback" ? { role: row.role, index: row.index } : undefined;
 	}
 
 	#selectSidebarProfile(id: string): void {
@@ -1273,6 +1603,15 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 		const roles = this.#currentRoles;
 		if (!this.#selectedRole || !roles.includes(this.#selectedRole)) {
 			this.#selectedRole = roles[0];
+			this.#selectedFallback = undefined;
+		}
+		const chain = this.#currentProfile?.fallbackChains?.[this.#selectedRole ?? ""] ?? [];
+		if (
+			!this.#selectedRole ||
+			this.#selectedFallback?.role !== this.#selectedRole ||
+			(this.#selectedFallback !== undefined && this.#selectedFallback.index >= chain.length)
+		) {
+			this.#selectedFallback = undefined;
 		}
 	}
 
