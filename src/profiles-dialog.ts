@@ -1468,13 +1468,19 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> implements Comp
 					const prefix = selected ? `${cursor} ` : padding(cursorWidth);
 					const available = Math.max(0, width - cursorWidth);
 					const modelColumn = Math.min(32, Math.floor(available / 2));
-					const fallback = rows[index]?.kind === "fallback";
+					const row = rows[index];
+					const fallback = row?.kind === "fallback";
 					// /models starts the branch one cell before the primary selector.
 					const label = fallback
 						? padding(Math.max(0, modelColumn - 1))
 						: fit(item.label, Math.max(0, modelColumn - 2)) + padding(Math.min(modelColumn, 2));
 					const model = truncateToWidth(item.description ?? "", available - visibleWidth(label));
-					const line = selected ? theme.selectedText(prefix + label + model) : prefix + label + theme.description(model);
+					const activeItem = this.#detailList.getSelectedItem();
+					const activeRow = activeItem && rows[Number(activeItem.value)];
+					const parent = row?.kind === "role" && activeRow?.kind === "fallback" && row.role === activeRow.role;
+					const line = selected
+						? theme.selectedText(prefix + label + model)
+						: prefix + (parent ? theme.selectedText(label) : label) + theme.description(model);
 					return [hovered && theme.hovered ? theme.hovered(line) : line];
 				},
 			},

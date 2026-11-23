@@ -2031,10 +2031,14 @@ class ProfilesDialog {
         const prefix = selected ? `${cursor} ` : padding2(cursorWidth);
         const available = Math.max(0, width - cursorWidth);
         const modelColumn = Math.min(32, Math.floor(available / 2));
-        const fallback = rows[index]?.kind === "fallback";
+        const row2 = rows[index];
+        const fallback = row2?.kind === "fallback";
         const label = fallback ? padding2(Math.max(0, modelColumn - 1)) : fit2(item.label, Math.max(0, modelColumn - 2)) + padding2(Math.min(modelColumn, 2));
         const model = truncateToWidth2(item.description ?? "", available - visibleWidth2(label));
-        const line = selected ? theme.selectedText(prefix + label + model) : prefix + label + theme.description(model);
+        const activeItem = this.#detailList.getSelectedItem();
+        const activeRow = activeItem && rows[Number(activeItem.value)];
+        const parent = row2?.kind === "role" && activeRow?.kind === "fallback" && row2.role === activeRow.role;
+        const line = selected ? theme.selectedText(prefix + label + model) : prefix + (parent ? theme.selectedText(label) : label) + theme.description(model);
         return [hovered && theme.hovered ? theme.hovered(line) : line];
       }
     });

@@ -658,6 +658,33 @@ describe("ProfilesDialog", () => {
 		expect(settings.getModelRole("default")).toBeUndefined();
 	});
 
+	test("selecting a fallback highlights only its parent role label", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({ default: "provider-a/model-1" }, "Work", {
+			default: ["provider-a/model-2"],
+		});
+		const dialog = new ProfilesDialog(tui, {
+			...theme,
+			fg: (color: string, text: string) => color === "accent" ? `\x1b[31m${text}\x1b[39m` : text,
+		} as Theme, {
+			store,
+			settings: testSettings(),
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\t");
+		expect(dialog.render(68).find(line => line.includes("DEFAULT"))).toContain("\x1b[31m> DEFAULT");
+		await dialog.processInput("\x1b[B");
+		const lines = dialog.render(68);
+		expect(lines.find(line => line.includes("DEFAULT"))).toMatch(/\x1b\[31mDEFAULT +\x1b\[39mprovider-a\/model-1/);
+		expect(lines.find(line => line.includes("provider-a/model-2"))).toMatch(/\x1b\[31m> +-> provider-a\/model-2/);
+		await dialog.processInput("\x1b[B");
+		expect(dialog.render(68).find(line => line.includes("DEFAULT"))).not.toContain("\x1b[31mDEFAULT");
+	});
+
 	test("Ctrl+C closes from every nested screen", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
