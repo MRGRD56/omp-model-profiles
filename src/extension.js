@@ -918,6 +918,8 @@ defineRolePainter("col", FRAME_ROLE, (node, cx) => {
     case "pick-model":
       append("modelQuery");
       append("models");
+      while (out.length < rows - 3 - Number(Boolean(screen.status)))
+        out.push(frame(""));
       break;
     case "pick-effort":
       append("efforts");
@@ -927,6 +929,8 @@ defineRolePainter("col", FRAME_ROLE, (node, cx) => {
   if (screen.status)
     status(screen.status);
   out.push(frame(theme.fg("dim", screen.footer)), rule(box.bottomLeft, box.bottomRight));
+  if (screen.mode === "pick-effort")
+    return { rows: [...Array(rows - out.length).fill(""), ...out] };
   return { rows: out, cursor };
 });
 

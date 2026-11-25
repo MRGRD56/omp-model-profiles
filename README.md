@@ -84,6 +84,8 @@ Opening the manager clears the screen before reading profiles. If loading takes 
 
 `Ctrl+N` opens the same creation form with the original name filled in. Edit it to a unique name before saving. The new profile copies the selected profile without changing the active OMP settings.
 
+The model picker keeps the full terminal height while filtering, including when no models match. The compact reasoning-effort picker opens at the bottom of the terminal.
+
 The role list shows `auto → provider/model` when OMP can resolve a role without an explicit profile assignment. The preview uses the selected profile's assignments and does not apply it. Fallbacks appear under the role in the model column, in retry order, as in `/models`. Selecting a fallback highlights its role name while keeping the cursor on the fallback row. A newly selected fallback inherits the primary's reasoning effort by default; use `t` to set an explicit effort or return to inheritance. Edits change only the saved profile until you apply it.
 
 New profiles capture the global role fallback chains. Applying a profile updates primary assignments in the configured global or project layer and replaces the global role chains in `retry.fallbackChains`. Roles omitted from the profile's fallback map lose their previous global chains. An empty or missing fallback map clears all global role chains, including when applying older profiles. Model- and provider-specific rules and project overrides are left untouched.

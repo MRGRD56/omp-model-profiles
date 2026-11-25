@@ -641,7 +641,13 @@ describe("ProfilesDialog", () => {
 		let effort = dialog.debugState().pickEffort as Record<string, unknown>;
 		expect(effort.itemCount).toBe(7); // default + min/low/medium/high/xhigh/max
 		expect(effort.selectedItemLabel).toBe("high");
-		rendered = dialog.render(100).join("\n");
+		const effortRows = dialog.render(100);
+		expect(effortRows).toHaveLength(viewport.rows);
+		const effortTitle = effortRows.findIndex(line => line.includes("Pick Reasoning Effort · Default"));
+		expect(effortTitle).toBeGreaterThan(0);
+		expect(effortRows.slice(0, effortTitle).every(line => line.trim() === "")).toBe(true);
+		expect(effortRows.at(-2)).toContain("Esc");
+		rendered = effortRows.join("\n");
 		expect(rendered).toContain("Pick Reasoning Effort · Default");
 		expect(rendered).toContain("low");
 		expect(rendered).toContain("medium");
@@ -701,10 +707,22 @@ describe("ProfilesDialog", () => {
 		let picker = dialog.debugState().pickModel as Record<string, unknown>;
 		expect(picker.filteredItemCount).toBe(2);
 		expect(picker.resolvedCurrentSelector).toBe("provider-c/image-1");
+		const unfiltered = dialog.render(viewport.columns);
+		expect(unfiltered).toHaveLength(viewport.rows);
 
 		for (const ch of "image-2") await dialog.processInput(ch);
 		picker = dialog.debugState().pickModel as Record<string, unknown>;
 		expect(picker.filteredItemCount).toBe(1);
+		const filtered = dialog.render(viewport.columns);
+		expect(filtered).toHaveLength(viewport.rows);
+		expect(filtered[0]).toBe(unfiltered[0]);
+		expect(filtered.at(-2)).toBe(unfiltered.at(-2));
+		await dialog.paste("zzzzzzzzzzzzzzzz");
+		const empty = dialog.render(viewport.columns);
+		expect(empty).toHaveLength(viewport.rows);
+		expect(empty.join("\n")).toContain("No matching models");
+		expect(empty.at(-2)).toBe(unfiltered.at(-2));
+		await dialog.processInput("\x1f");
 		await dialog.processInput("\n");
 		expect(store.profiles[0]?.models.image).toBe("provider-c/image-2");
 	});

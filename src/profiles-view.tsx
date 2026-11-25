@@ -208,12 +208,19 @@ defineRolePainter("col", FRAME_ROLE, (node, cx) => {
 		case "create-profile":
 		case "rename": append("name"); break;
 		case "confirm-delete": break;
-		case "pick-model": append("modelQuery"); append("models"); break;
+		case "pick-model":
+			append("modelQuery");
+			append("models");
+			// Keep the search field and footer anchored even when few rows match.
+			while (out.length < rows - 3 - Number(Boolean(screen.status))) out.push(frame(""));
+			break;
 		case "pick-effort": append("efforts"); break;
 	}
 	out.push(rule(box.teeRight, box.teeLeft, wide ? box.teeUp : undefined));
 	if (screen.status) status(screen.status);
 	out.push(frame(theme.fg("dim", screen.footer)), rule(box.bottomLeft, box.bottomRight));
+	// A short fullscreen overlay centers its rows; use the blank space above the effort sheet.
+	if (screen.mode === "pick-effort") return { rows: [...Array<string>(rows - out.length).fill(""), ...out] };
 	return { rows: out, cursor };
 });
 
