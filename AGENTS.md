@@ -148,40 +148,15 @@ When changing the UI:
 2. Read the affected source and tests before editing. For OMP behavior, inspect the installed upstream API instead of assuming a contract.
 3. Make the smallest complete change. Update every affected caller and remove code made obsolete by that change.
 4. Add or update tests only for observable behavior, boundaries, state transitions, conflict handling, or real error paths. Do not test source text or implementation wiring.
-5. Run the static and automated checks:
-
-   ```sh
-   bun run typecheck
-   bun test
-   ```
-
-   `bun run typecheck` runs `bun run build` first, which regenerates `src/extension.js` from the current sources.
-
-6. Refresh the linked OMP installation:
-
-   ```sh
-   omp plugin link .
-   omp plugin list --json
-   ```
-
-7. In a live OMP session, run:
-
-   ```text
-   /reload-plugins
-   /profiles
-   ```
-
-8. Exercise the changed path in the actual TUI. For interaction changes, verify navigation, rendering, the action result, and the relevant error or cancel path.
-
-Do not consider a change complete after tests alone. The extension must also load through OMP and the changed behavior must work in the live TUI.
+5. Follow the required completion gate below: verify, commit, push, then update and smoke-test the local installation.
 
 ## Updating the user's OMP installation
 
 ### Linked checkout: current installation flow
 
-This repository is currently installed with `omp plugin link .`. OMP creates a user-level link to the working tree instead of copying the source. Source edits therefore do not require a package reinstall, but the compiled `src/extension.js` must be rebuilt and the running OMP process must reload the extension.
+This repository is installed with `omp plugin link .`, which links the working tree rather than copying it. After a local change, follow the required completion gate below; no pull or reinstall from GitHub is needed.
 
-After updating the checkout, run from the repository root:
+To update an existing linked checkout from upstream instead, run from the repository root:
 
 ```sh
 git pull --ff-only
@@ -191,13 +166,7 @@ omp plugin link .
 omp plugin list --json
 ```
 
-Then reload the running OMP session:
-
-```text
-/reload-plugins
-```
-
-If reload is unavailable or fails, restart OMP. Open `/profiles` once to confirm that the extension loads and stored profiles remain available.
+Start a fresh OMP process and open `/profiles` to confirm that the extension loads and stored profiles remain available. `/reload-plugins` is not sufficient to reload the compiled extension.
 
 Notes:
 
@@ -228,15 +197,14 @@ Then reload plugins or restart OMP and verify `/profiles`. The GitHub shorthand 
 
 ## Required completion gate
 
-After every repository change:
+After every repository change, complete these steps in order unless the user explicitly requests otherwise:
 
 1. If `package.json` or `bun.lock` changed, run `bun install`.
-2. Run `bun run typecheck`. It rebuilds `src/extension.js` from the current sources and must report zero type errors.
-3. Commit the regenerated `src/extension.js`; it is the entrypoint OMP loads.
-4. Run `bun test` and require all tests to pass.
-5. Run `omp plugin link .` from the repository root.
+2. Run `bun run typecheck` and `bun test`; both must pass. The typecheck script rebuilds `src/extension.js`.
+3. Commit the intended changes, including `src/extension.js` if regenerated.
+4. Push the commit to the current branch's upstream without force. Do not stop at a local commit.
+5. Update the local installation with `omp plugin link .` from the repository root.
 6. Run `omp plugin list --json` and verify the enabled entry, repository link, and `./src/extension.js` manifest entrypoint.
-7. Reload a live OMP session with `/reload-plugins` or restart OMP.
-8. Open `/profiles` and smoke-test the behavior affected by the change.
+7. Start a fresh OMP process, open `/profiles`, and smoke-test the behavior affected by the change.
 
 The linked working tree is the installed extension, and OMP loads its committed `src/extension.js`. Rebuild that entrypoint after source edits instead of copying files into the plugin directory. Never maintain a separate copied build.
