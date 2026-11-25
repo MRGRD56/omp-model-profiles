@@ -98,11 +98,13 @@ defineRolePainter("picker", PICKER_ROLE, (node, cx) => {
 			case "profiles": {
 				const create = row === count - 1;
 				const active = (item as ProfileItem).active === true;
-				const badge = active && available >= activeWidth + 11 ? "  ACTIVE" : "";
+				const badge = active && available >= activeWidth + 11 ? "ACTIVE" : "";
 				const marker = create ? "" : `${theme.fg("success", padTo(active ? activeGlyph : "", activeWidth))} `;
-				const name = truncate(label, Math.max(0, available - visibleWidth(marker) - badge.length));
+				const nameWidth = available - (create ? 0 : activeWidth + 1) - (badge ? badge.length + 2 : 0);
+				const name = truncate(label, nameWidth, theme.symbols.ellipsis);
 				const body = theme.style([active ? "strong" : "", on || create ? "accent" : ""].join(" ").trim(), name);
-				line = theme.fg("accent", pointer) + marker + body + theme.style("success strong", badge);
+				line = theme.fg("accent", pointer) + marker + body;
+				if (badge) line = padTo(line, width - badge.length) + theme.style("success strong", badge);
 				if (on && focused) line = theme.bg("selectedBg", padTo(line, width));
 				break;
 			}
@@ -111,9 +113,9 @@ defineRolePainter("picker", PICKER_ROLE, (node, cx) => {
 				const labelCells = (item as RoleItem).parent ? Math.max(0, modelColumn - 1) : modelColumn;
 				const title = padTo(truncate(label, Math.max(0, labelCells - 2)), labelCells);
 				const model = truncate(detail, available - labelCells);
-				line = on && focused
+				line = on
 					? theme.fg("accent", pointer + title + model)
-					: pointer + (on || (focused && item.id === parent) ? theme.fg("accent", title) : title) + theme.fg("muted", model);
+					: pointer + (focused && item.id === parent ? theme.fg("accent", title) : title) + theme.fg("muted", model);
 				break;
 			}
 			case "models":
@@ -219,8 +221,12 @@ defineRolePainter("col", FRAME_ROLE, (node, cx) => {
 	out.push(rule(box.teeRight, box.teeLeft, wide ? box.teeUp : undefined));
 	if (screen.status) status(screen.status);
 	out.push(frame(theme.fg("dim", screen.footer)), rule(box.bottomLeft, box.bottomRight));
-	// A short fullscreen overlay centers its rows; use the blank space above the effort sheet.
-	if (screen.mode === "pick-effort") return { rows: [...Array<string>(rows - out.length).fill(""), ...out] };
+	// The fullscreen host centers short views; reserve the empty rows above these sheets.
+	if (out.length < rows) {
+		const top = rows - out.length;
+		out.unshift(...Array<string>(top).fill(""));
+		if (cursor) cursor = { row: cursor.row + top, col: cursor.col };
+	}
 	return { rows: out, cursor };
 });
 

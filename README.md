@@ -84,7 +84,9 @@ Opening the manager clears the screen before reading profiles. If loading takes 
 
 `Ctrl+N` opens the same creation form with the original name filled in. Edit it to a unique name before saving. The new profile copies the selected profile without changing the active OMP settings.
 
-The model picker keeps the full terminal height while filtering, including when no models match. The compact reasoning-effort picker opens at the bottom of the terminal.
+The model picker keeps the full terminal height while filtering, including when no models match. Compact dialogs open at the bottom of the terminal: reasoning effort, creating or cloning a profile, renaming, and confirming deletion.
+
+The `ACTIVE` badge sits at the right edge of the profile list; long names are shortened with an ellipsis. The selected role and its model stay highlighted when focus is on the profiles panel.
 
 The role list shows `auto → provider/model` when OMP can resolve a role without an explicit profile assignment. The preview uses the selected profile's assignments and does not apply it. Fallbacks appear under the role in the model column, in retry order, as in `/models`. Selecting a fallback highlights its role name while keeping the cursor on the fallback row. A newly selected fallback inherits the primary's reasoning effort by default; use `t` to set an explicit effort or return to inheritance. Edits change only the saved profile until you apply it.
 

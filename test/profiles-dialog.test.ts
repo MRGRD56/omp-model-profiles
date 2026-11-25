@@ -373,15 +373,27 @@ describe("ProfilesDialog", () => {
 		expect(dialog.debugState().mode).toBe("create-profile");
 
 		for (const width of [40, 60, 100]) {
-			for (const line of dialog.render(width)) {
-				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
-			}
+			const lines = dialog.render(width);
+			expect(lines).toHaveLength(viewport.rows);
+			const title = lines.findIndex(line => line.includes("Create Profile"));
+			expect(title).toBeGreaterThan(0);
+			expect(lines.slice(0, title).every(line => line.trim() === "")).toBe(true);
+			expect(lines.at(-2)).toContain("Esc");
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 		}
 
 		// Empty submit creates the suggested default name.
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("browse");
 		expect(dialog.debugState().profiles).toEqual(["Profile 1"]);
+		await dialog.processInput("\x0e");
+		const clone = dialog.render(100);
+		expect(clone).toHaveLength(viewport.rows);
+		const cloneTitle = clone.findIndex(line => line.includes("Create Profile"));
+		expect(cloneTitle).toBeGreaterThan(0);
+		expect(clone.slice(0, cloneTitle).every(line => line.trim() === "")).toBe(true);
+		expect(clone.slice(cloneTitle).join("\n")).toContain("Profile 1");
+		await dialog.processInput("\x1b");
 
 		// A duplicate name surfaces an error and stays in the prompt.
 		await dialog.processInput("n");
@@ -523,7 +535,8 @@ describe("ProfilesDialog", () => {
 	test("renders active profile state and a themed create action", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
-		await store.create({ default: "provider-a/model-1" }, "Active");
+		const longName = `Active ${"界".repeat(22)}`;
+		await store.create({ default: "provider-a/model-1" }, longName);
 		await store.create({ default: "provider-a/model-2" }, "Other");
 
 		const settings = testSettings({ global: { default: "provider-a/model-1" } });
@@ -538,6 +551,10 @@ describe("ProfilesDialog", () => {
 		let rendered = dialog.render(60).join("\n");
 		expect(rendered).toContain("✓");
 		expect(rendered).toContain("ACTIVE");
+		const wideActive = dialog.render(100).find(line => line.includes("ACTIVE"))!;
+		const [, sidebar] = wideActive.split("|");
+		expect(sidebar).toMatch(/… {2,3}ACTIVE $/);
+		expect(visibleWidth(sidebar!)).toBe(Math.floor(100 / 3) + 2);
 		expect(rendered).toContain("[ + New profile ]");
 		settings.setModelRole("default", "provider-a/model-2");
 		rendered = dialog.render(60).join("\n");
@@ -558,7 +575,7 @@ describe("ProfilesDialog", () => {
 		expect(rendered).not.toContain("Other");
 
 		await dialog.processInput("\x1b[A");
-		expect(dialog.debugState().selectedProfile).toBe("Active");
+		expect(dialog.debugState().selectedProfile).toBe(longName);
 		await dialog.processInput("\x1b[B");
 		await dialog.processInput("\x1b[B");
 		expect(dialog.debugState().selectedProfile).toBeNull();
@@ -791,14 +808,18 @@ describe("ProfilesDialog", () => {
 
 		const accent = new SgrState().feed(theme.fgSgr("accent")).open();
 		const highlighted = (text: string) => {
-			const row = dialog.render(68, { ansi: true }).find(line => line.includes(text));
+			const row = dialog.render(100, { ansi: true }).find(line => line.includes(text));
 			if (!row) throw new Error(`Missing rendered text: ${text}`);
 			const state = new SgrState().feed(row.slice(0, row.indexOf(text))).open();
 			return state.slice(2, -1).split(";").includes(accent.slice(2, -1));
 		};
+		expect(highlighted("DEFAULT")).toBe(true);
+		expect(highlighted("provider-a/model-1")).toBe(true);
+		expect(highlighted("provider-a/model-2")).toBe(false);
 
 		await dialog.processInput("\t");
 		expect(highlighted("DEFAULT")).toBe(true);
+		expect(highlighted("provider-a/model-1")).toBe(true);
 		await dialog.processInput("\x1b[B");
 		expect(highlighted("DEFAULT")).toBe(true);
 		expect(highlighted("provider-a/model-1")).toBe(false);
@@ -932,10 +953,17 @@ describe("ProfilesDialog", () => {
 		await dialog.processInput("e");
 		expect(dialog.debugState().mode).toBe("rename");
 		fits();
+		const rename = dialog.render(100);
+		expect(rename).toHaveLength(terminal.rows);
+		expect(rename.at(-6)).toContain("Rename Profile");
 		await dialog.processInput("\x1b");
 		await dialog.processInput("d");
 		expect(dialog.debugState().mode).toBe("confirm-delete");
 		fits();
+		const confirm = dialog.render(100);
+		expect(confirm).toHaveLength(terminal.rows);
+		expect(confirm.findIndex(line => line.includes("Delete Profile"))).toBeGreaterThan(0);
+		expect(confirm.at(-2)).toContain("Esc");
 		await dialog.processInput("\x1b");
 		await dialog.processInput("\t");
 		fits();
