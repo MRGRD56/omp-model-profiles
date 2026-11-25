@@ -50,6 +50,7 @@ export function snapshotLayerModelRoles(
 }
 
 const RETRY_FALLBACK_CHAINS_ID = "retry.fallbackChains";
+const NO_ROLE_FALLBACKS: Readonly<Record<string, string[]>> = {};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -132,7 +133,8 @@ function prepareRoleFallbackChains(
 
 /**
  * Apply a profile as the complete role-assignment set for the configured
- * storage layer, then switch the live session to the effective default model.
+ * storage layer and replace the global role fallback chains, then switch
+ * the live session to the effective default model.
  *
  * Any unavailable concrete selector aborts before a single mutation, so a
  * broken profile can never leave the settings half-applied.
@@ -144,19 +146,18 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 	session: ApplySession<M>,
 ): Promise<ApplyOutcome> {
 	const storage = cfgModelRoleStorage.get(settings);
+	const fallbackChains = profile.fallbackChains ?? NO_ROLE_FALLBACKS;
 
 	const unavailable = new Set<string>();
 	for (const [role, selector] of Object.entries(profile.models)) {
 		if (selector.length > 0 && !models.resolve(role, selector)) unavailable.add(role);
 	}
-	if (profile.fallbackChains !== undefined) {
-		for (const [role, chain] of Object.entries(profile.fallbackChains)) {
-			if (role.includes("/")) continue;
-			for (const selector of chain) {
-				const candidate = selector.trim();
-				if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
-					unavailable.add(role);
-				}
+	for (const [role, chain] of Object.entries(fallbackChains)) {
+		if (role.includes("/")) continue;
+		for (const selector of chain) {
+			const candidate = selector.trim();
+			if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
+				unavailable.add(role);
 			}
 		}
 	}
@@ -167,9 +168,7 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 	const roles = new Set(Object.keys(snapshotLayerModelRoles(settings, storage)));
 	for (const role of orderedRoleIds(settings, profile.models)) roles.add(role);
 
-	const fallbackUpdate = profile.fallbackChains === undefined
-		? undefined
-		: prepareRoleFallbackChains(settings, profile.fallbackChains);
+	const fallbackUpdate = prepareRoleFallbackChains(settings, fallbackChains);
 	if (fallbackUpdate) fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
 
 	if (storage === "global") {
@@ -224,9 +223,8 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 }
 
 /**
- * Whether `profile` matches its primary role layer and, when managed, the
- * global role fallback chains. No active marker is persisted, so manual edits
- * are reflected immediately.
+ * Whether `profile` matches its primary role layer and the global role fallback
+ * chains. No active marker is persisted, so manual edits are reflected immediately.
  */
 export function isProfileActive(
 	profile: ModelProfile,
@@ -239,11 +237,5 @@ export function isProfileActive(
 	for (const key of profileKeys) {
 		if (!Object.hasOwn(target, key) || profile.models[key] !== target[key]) return false;
 	}
-	if (
-		profile.fallbackChains !== undefined &&
-		!fallbackChainsEqual(profile.fallbackChains, targetFallbackChains)
-	) {
-		return false;
-	}
-	return true;
+	return fallbackChainsEqual(profile.fallbackChains ?? NO_ROLE_FALLBACKS, targetFallbackChains);
 }

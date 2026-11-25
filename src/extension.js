@@ -313,6 +313,7 @@ function snapshotLayerModelRoles(settings, storage) {
   return Object.fromEntries(entries);
 }
 var RETRY_FALLBACK_CHAINS_ID = "retry.fallbackChains";
+var NO_ROLE_FALLBACKS = {};
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -376,20 +377,19 @@ function prepareRoleFallbackChains(settings, profileChains) {
 }
 async function applyProfile(profile, settings, models, session) {
   const storage = cfgModelRoleStorage.get(settings);
+  const fallbackChains = profile.fallbackChains ?? NO_ROLE_FALLBACKS;
   const unavailable = new Set;
   for (const [role, selector] of Object.entries(profile.models)) {
     if (selector.length > 0 && !models.resolve(role, selector))
       unavailable.add(role);
   }
-  if (profile.fallbackChains !== undefined) {
-    for (const [role, chain] of Object.entries(profile.fallbackChains)) {
-      if (role.includes("/"))
-        continue;
-      for (const selector of chain) {
-        const candidate = selector.trim();
-        if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
-          unavailable.add(role);
-        }
+  for (const [role, chain] of Object.entries(fallbackChains)) {
+    if (role.includes("/"))
+      continue;
+    for (const selector of chain) {
+      const candidate = selector.trim();
+      if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
+        unavailable.add(role);
       }
     }
   }
@@ -399,7 +399,7 @@ async function applyProfile(profile, settings, models, session) {
   const roles = new Set(Object.keys(snapshotLayerModelRoles(settings, storage)));
   for (const role of orderedRoleIds(settings, profile.models))
     roles.add(role);
-  const fallbackUpdate = profile.fallbackChains === undefined ? undefined : prepareRoleFallbackChains(settings, profile.fallbackChains);
+  const fallbackUpdate = prepareRoleFallbackChains(settings, fallbackChains);
   if (fallbackUpdate)
     fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
   if (storage === "global") {
@@ -454,10 +454,7 @@ function isProfileActive(profile, target, targetFallbackChains) {
     if (!Object.hasOwn(target, key) || profile.models[key] !== target[key])
       return false;
   }
-  if (profile.fallbackChains !== undefined && !fallbackChainsEqual(profile.fallbackChains, targetFallbackChains)) {
-    return false;
-  }
-  return true;
+  return fallbackChainsEqual(profile.fallbackChains ?? NO_ROLE_FALLBACKS, targetFallbackChains);
 }
 
 // src/model-catalog.ts

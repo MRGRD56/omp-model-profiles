@@ -218,29 +218,30 @@ describe("applyProfile", () => {
 		]);
 	});
 
-	test("legacy profiles leave global fallback chains unmanaged", async () => {
-		const settings = testSettings({ global: { default: "provider/old" } });
-		const originalChains = {
+	test("switching profiles removes omitted role chains and keeps model and provider rules", async () => {
+		const settings = testSettings({ global: { default: "provider/main" } });
+		const nativeRules = {
 			"provider/model": ["openai/native-fallback"],
-			default: ["provider/old-fallback"],
-			tiny: [],
+			"provider/*": ["openai/*"],
 		};
-		setFallbackChains(settings, originalChains);
+		setFallbackChains(settings, nativeRules);
+		const primary = { default: "provider/main" };
+		const models = resolvingModels((_role, spec) => providerModel(spec));
+		const activeSession = session().api;
 
-		const outcome = await applyProfile(
-			profile({ default: "provider/new" }),
-			settings,
-			resolvingModels((_role, spec) => providerModel(spec)),
-			session().api,
-		);
-
-		expect(outcome.ok).toBe(true);
-		expect(settings.getGlobalModelRole("default")).toBe("provider/new");
-		expect(snapshotRoleFallbackChains(settings)).toEqual({
+		expect((await applyProfile(profile(primary, {
 			default: ["provider/old-fallback"],
+			task: ["provider/task-fallback"],
 			tiny: [],
-		});
-		expect(persistedFallbackChains(settings)).toEqual(originalChains);
+		}), settings, models, activeSession)).ok).toBe(true);
+		expect(Object.keys(snapshotRoleFallbackChains(settings))).toEqual(["default", "task", "tiny"]);
+
+		const partial = { default: ["provider/replacement"] };
+		expect((await applyProfile(profile(primary, partial), settings, models, activeSession)).ok).toBe(true);
+		expect(persistedFallbackChains(settings)).toEqual({ ...nativeRules, ...partial });
+
+		expect((await applyProfile(profile(primary), settings, models, activeSession)).ok).toBe(true);
+		expect(persistedFallbackChains(settings)).toEqual(nativeRules);
 	});
 
 	test("an explicit empty fallback map clears stale role chains only", async () => {
@@ -464,9 +465,11 @@ describe("isProfileActive", () => {
 		).toBe(false);
 	});
 
-	test("legacy profiles leave fallback chains unmanaged", () => {
-		const legacy = profile({ default: "provider/model" });
+	test("a profile without fallback data is active only when there are no role chains", () => {
+		const primary = { default: "provider/model" };
+		const legacy = profile(primary);
 
-		expect(isProfileActive(legacy, { default: "provider/model" }, { task: ["provider/fallback"] })).toBe(true);
+		expect(isProfileActive(legacy, primary, { task: ["provider/fallback"] })).toBe(false);
+		expect(isProfileActive(legacy, primary, {})).toBe(true);
 	});
 });
