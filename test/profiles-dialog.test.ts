@@ -2,9 +2,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { visibleWidth, type Theme, type TUI } from "@oh-my-pi/pi-tui";
-import type { ModelBrowserItem } from "@oh-my-pi/pi-coding-agent";
-import { ProfilesDialog } from "../src/profiles-dialog";
+import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
+import type { ModelBrowserItem } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
+import { signal, UiNode } from "@oh-my-pi/pi-tui";
+import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
+import "@oh-my-pi/pi-tui/term/backend";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { SgrState, stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { loadThemeJsonSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { bold, createTheme, inverse, italic, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
+import { ProfilesDialog, type ProfilesDialogDeps } from "../src/profiles-dialog";
 import { ProfileStore } from "../src/profile-store";
 import type { ModelRef } from "../src/apply-profile";
 import { testSettings } from "./test-settings";
@@ -16,53 +24,56 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	for (const dispose of disposeDialogs.splice(0)) dispose();
 	await rm(dir, { recursive: true, force: true });
 });
 
-const tui = {
-	terminal: { rows: 24, columns: 100 },
-	requestRender: () => {},
-} as unknown as TUI;
+const baseTheme = loadThemeJsonSync("dark");
+const theme = Object.assign(
+	createTheme(
+		{
+			...baseTheme,
+			colors: { ...baseTheme.colors, accent: 1 },
+			symbols: { preset: "ascii", overrides: { "status.success": "✓", "cmd.plus": "+" } },
+		},
+		{ depth: "16" },
+	),
+	{ bold, inverse, italic, strikethrough, underline },
+) satisfies ExtensionTheme;
 
-const theme = {
-	fg: (_color: string, text: string) => text,
-	bg: (_color: string, text: string) => text,
-	bold: (text: string) => text,
-	getSymbolPreset: () => "ascii",
-	symbol: (key: string) => (key === "icon.search" ? "/" : key === "cmd.plus" ? "+" : key),
-	status: { success: "✓", enabled: "+", disabled: "!" },
-	icon: { context: "ctx:" },
-	nav: { cursor: ">" },
-	boxRound: {
-		topLeft: "+",
-		topRight: "+",
-		bottomLeft: "+",
-		bottomRight: "+",
-		horizontal: "-",
-		vertical: "|",
-		teeDown: "+",
-		teeUp: "+",
-		teeLeft: "+",
-		teeRight: "+",
-		cross: "+",
-	},
-	boxSharp: {
-		topLeft: "+",
-		topRight: "+",
-		bottomLeft: "+",
-		bottomRight: "+",
-		horizontal: "-",
-		vertical: "|",
-		teeDown: "+",
-		teeUp: "+",
-		teeLeft: "+",
-		teeRight: "+",
-		cross: "+",
-	},
-	md: { quoteBorder: "|", hrChar: "-", colorSwatch: "[]" },
-	spinnerFrames: ["-", "\\", "|", "/"],
-	getSpinnerFrames: (_type: string) => ["-", "\\", "|", "/"],
-} as unknown as Theme;
+const viewport = { columns: 100, rows: 24 };
+const disposeDialogs: Array<() => void> = [];
+
+function openDialog(deps: ProfilesDialogDeps<TestModel>, terminal = { ...viewport }) {
+	const size = signal({ ...terminal });
+	const dialog = new ProfilesDialog({ size, requestRender: () => {} }, theme, deps);
+	const env = staticEnvironment(theme);
+	disposeDialogs.push(() => dialog.dispose());
+
+	async function processInput(raw: string): Promise<void> {
+		const events = decodeInput(raw);
+		if (events.length === 0) throw new Error(`Invalid terminal input fixture: ${JSON.stringify(raw)}`);
+		for (const event of events) {
+			if (event.type === "key") await dialog.processInput(event.key);
+			else if (event.type === "paste") await dialog.processInput(event.paste);
+			else throw new Error(`Unexpected input fixture: ${event.type}`);
+		}
+	}
+
+	return {
+		processInput,
+		paste: (text: string) => processInput(`\x1b[200~${text}\x1b[201~`),
+		debugState: () => dialog.debugState(),
+		render(width: number, { ansi = false } = {}): readonly string[] {
+			const height = terminal.rows;
+			size.set({ columns: width, rows: height });
+			const root = dialog.view();
+			if (!(root instanceof UiNode)) throw new Error("Expected a retained dialog root node");
+			const { rows } = paintNode(env, root, width, height);
+			return ansi ? rows : rows.map(stripEscapes);
+		},
+	};
+}
 
 type TestModel = ModelBrowserItem["model"];
 
@@ -115,7 +126,7 @@ describe("ProfilesDialog", () => {
 		const models = fakeModels();
 		const setModelCalls: ModelRef[] = [];
 		let closed = false;
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings,
 			models,
@@ -134,10 +145,10 @@ describe("ProfilesDialog", () => {
 		// Create two profiles from the empty state, each via the name prompt.
 		await dialog.processInput("n");
 		expect(dialog.debugState().mode).toBe("create-profile");
-		await dialog.processInput("Profile 1");
+		await dialog.paste("Profile 1");
 		await dialog.processInput("\n");
 		await dialog.processInput("n");
-		await dialog.processInput("Profile 2");
+		await dialog.paste("Profile 2");
 		await dialog.processInput("\n");
 		expect(dialog.debugState().profiles).toEqual(["Profile 1", "Profile 2"]);
 		expect(dialog.debugState().selectedProfile).toBe("Profile 2");
@@ -220,7 +231,7 @@ describe("ProfilesDialog", () => {
 
 		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 		let switched = 0;
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings,
 			models: fakeModels(),
@@ -277,7 +288,7 @@ describe("ProfilesDialog", () => {
 		await competing.load();
 		await competing.create({ default: "provider-a/model-1" }, "Other");
 
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
@@ -309,7 +320,7 @@ describe("ProfilesDialog", () => {
 			await remove(id);
 		};
 
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
@@ -333,7 +344,7 @@ describe("ProfilesDialog", () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		let closed = false;
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
@@ -349,7 +360,7 @@ describe("ProfilesDialog", () => {
 	test("create prompts for a name, defaults when empty, rejects duplicates", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
@@ -374,7 +385,7 @@ describe("ProfilesDialog", () => {
 
 		// A duplicate name surfaces an error and stays in the prompt.
 		await dialog.processInput("n");
-		await dialog.processInput("Profile 1");
+		await dialog.paste("Profile 1");
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("create-profile");
 		expect(dialog.debugState().createError).toContain("already exists");
@@ -388,11 +399,90 @@ describe("ProfilesDialog", () => {
 
 		// A custom name creates the profile verbatim (trimmed).
 		await dialog.processInput("n");
-		await dialog.processInput("  Work  ");
+		await dialog.paste("  Work  ");
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("browse");
 		expect(store.profiles.map(p => p.name)).toEqual(["Profile 1", "Work"]);
 	});
+
+	test("pastes Unicode into name and search fields without invoking shortcuts", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const dialog = openDialog({
+			store,
+			settings: testSettings(),
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.paste("n");
+		expect(dialog.debugState().mode).toBe("browse");
+		expect(store.profiles).toHaveLength(0);
+
+		const name = "🧪 東京";
+		await dialog.processInput("n");
+		await dialog.paste(name);
+		expect(store.profiles).toHaveLength(0);
+		await dialog.processInput("\n");
+		expect(store.profiles.map(profile => profile.name)).toEqual([name]);
+
+		await dialog.paste("d");
+		expect(dialog.debugState().mode).toBe("browse");
+		const suffix = " café";
+		const renamed = name + suffix;
+		await dialog.processInput("e");
+		await dialog.paste(suffix);
+		await dialog.processInput("\x1b");
+		expect(dialog.debugState().mode).toBe("browse");
+		expect(store.profiles[0]?.name).toBe(name);
+		await dialog.processInput("e");
+		await dialog.paste(suffix);
+		await dialog.processInput("\n");
+		expect(store.profiles[0]?.name).toBe(renamed);
+
+		await store.create({}, "Other");
+		await dialog.processInput("/");
+		await dialog.paste(renamed);
+		expect(dialog.render(60).join("\n")).toContain(renamed);
+		await dialog.processInput("\n");
+		expect(dialog.debugState().filteredProfileNames).toEqual([renamed]);
+	});
+
+	test("two Apply inputs while switching models apply the profile only once", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const selector = "provider-a/model-2";
+		await store.create({ default: selector }, "Work");
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
+		const switched = Promise.withResolvers<boolean>();
+		const switching = Promise.withResolvers<void>();
+		const models: ModelRef[] = [];
+		const dialog = openDialog({
+			store,
+			settings,
+			models: fakeModels(),
+			pi: {
+				setModel: model => {
+					models.push(model);
+					switching.resolve();
+					return switched.promise;
+				},
+				setThinkingLevel: () => {},
+			},
+			done: () => {},
+		});
+
+		const first = dialog.processInput("\n");
+		await switching.promise;
+		const second = dialog.processInput("\n");
+		switched.resolve(true);
+		await Promise.all([first, second]);
+		expect(models.map(model => model.id)).toEqual(["model-2"]);
+		expect(settings.getModelRole("default")).toBe(selector);
+		expect(dialog.render(60).join("\n")).toContain("Applied Work");
+	});
+
 	test("sorts by last use, selects active profile, and refreshes order on reopen", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
@@ -402,7 +492,7 @@ describe("ProfilesDialog", () => {
 		await store.markUsed(recent.id, 2000);
 
 		const settings = testSettings({ global: { default: "provider-a/model-1" } });
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings,
 			models: fakeModels(),
@@ -419,7 +509,7 @@ describe("ProfilesDialog", () => {
 		expect(dialog.debugState().selectedProfile).toBe("Active");
 		expect(store.profiles.find(profile => profile.id === active.id)?.lastUsedAt).toBeGreaterThan(2000);
 
-		const reopened = new ProfilesDialog(tui, theme, {
+		const reopened = openDialog({
 			store,
 			settings,
 			models: fakeModels(),
@@ -434,10 +524,10 @@ describe("ProfilesDialog", () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		await store.create({ default: "provider-a/model-1" }, "Active");
-		const other = await store.create({ default: "provider-a/model-2" }, "Other");
+		await store.create({ default: "provider-a/model-2" }, "Other");
 
 		const settings = testSettings({ global: { default: "provider-a/model-1" } });
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings,
 			models: fakeModels(),
@@ -457,11 +547,18 @@ describe("ProfilesDialog", () => {
 		expect(activeLine).not.toContain("ACTIVE");
 		expect(otherLine).toContain("ACTIVE");
 
-		await store.rename(other.id, "Renamed");
+		await dialog.processInput("\x1b[B");
+		expect(dialog.debugState().selectedProfile).toBe("Other");
+		await dialog.processInput("e");
+		await dialog.processInput("\x7f".repeat("Other".length));
+		await dialog.paste("Renamed");
+		await dialog.processInput("\n");
 		rendered = dialog.render(60).join("\n");
 		expect(rendered).toContain("Renamed");
 		expect(rendered).not.toContain("Other");
 
+		await dialog.processInput("\x1b[A");
+		expect(dialog.debugState().selectedProfile).toBe("Active");
 		await dialog.processInput("\x1b[B");
 		await dialog.processInput("\x1b[B");
 		expect(dialog.debugState().selectedProfile).toBeNull();
@@ -491,7 +588,7 @@ describe("ProfilesDialog", () => {
 				designer: "provider-a/model-2",
 			},
 		});
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings,
 			models: fakeModels(),
@@ -519,7 +616,7 @@ describe("ProfilesDialog", () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		const profile = await store.create({ default: "provider-a/model-1:high" }, "Work");
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
@@ -561,7 +658,9 @@ describe("ProfilesDialog", () => {
 		effort = dialog.debugState().pickEffort as Record<string, unknown>;
 		expect(effort.selectedItemLabel).toBe("low");
 		await dialog.processInput("\x1b");
+		expect(dialog.debugState().mode).toBe("pick-model");
 		await dialog.processInput("\x1b");
+		expect(dialog.debugState().mode).toBe("browse");
 
 		await store.setModel(profile.id, "default", "missing/model:high");
 		await dialog.processInput("\n");
@@ -583,7 +682,7 @@ describe("ProfilesDialog", () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		await store.create({ default: "provider-a/model-1", image: "provider-c/image-1" }, "Media");
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings({ global: { default: "provider-a/model-1" } }),
 			models: fakeModels(),
@@ -617,7 +716,7 @@ describe("ProfilesDialog", () => {
 			default: ["provider-a/model-1:high", "provider-a/model-2"],
 		});
 		const settings = testSettings();
-		const dialog = new ProfilesDialog(tui, theme, {
+		const dialog = openDialog({
 			store,
 			settings,
 			models: { ...fakeModels(), previewAuto: () => new Map([["smol", fakeModel("provider-b", "model-1")]]) },
@@ -664,10 +763,7 @@ describe("ProfilesDialog", () => {
 		await store.create({ default: "provider-a/model-1" }, "Work", {
 			default: ["provider-a/model-2"],
 		});
-		const dialog = new ProfilesDialog(tui, {
-			...theme,
-			fg: (color: string, text: string) => color === "accent" ? `\x1b[31m${text}\x1b[39m` : text,
-		} as Theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
@@ -675,14 +771,22 @@ describe("ProfilesDialog", () => {
 			done: () => {},
 		});
 
+		const accent = new SgrState().feed(theme.fgSgr("accent")).open();
+		const highlighted = (text: string) => {
+			const row = dialog.render(68, { ansi: true }).find(line => line.includes(text));
+			if (!row) throw new Error(`Missing rendered text: ${text}`);
+			const state = new SgrState().feed(row.slice(0, row.indexOf(text))).open();
+			return state.slice(2, -1).split(";").includes(accent.slice(2, -1));
+		};
+
 		await dialog.processInput("\t");
-		expect(dialog.render(68).find(line => line.includes("DEFAULT"))).toContain("\x1b[31m> DEFAULT");
+		expect(highlighted("DEFAULT")).toBe(true);
 		await dialog.processInput("\x1b[B");
-		const lines = dialog.render(68);
-		expect(lines.find(line => line.includes("DEFAULT"))).toMatch(/\x1b\[31mDEFAULT +\x1b\[39mprovider-a\/model-1/);
-		expect(lines.find(line => line.includes("provider-a/model-2"))).toMatch(/\x1b\[31m> +-> provider-a\/model-2/);
+		expect(highlighted("DEFAULT")).toBe(true);
+		expect(highlighted("provider-a/model-1")).toBe(false);
+		expect(highlighted("->")).toBe(true);
 		await dialog.processInput("\x1b[B");
-		expect(dialog.render(68).find(line => line.includes("DEFAULT"))).not.toContain("\x1b[31mDEFAULT");
+		expect(highlighted("DEFAULT")).toBe(false);
 	});
 
 	test("Ctrl+C closes from every nested screen", async () => {
@@ -690,7 +794,10 @@ describe("ProfilesDialog", () => {
 		await store.load();
 		await store.create({ default: "provider-a/model-1:high" }, "Work");
 
-		const enterNestedModes: Array<{ mode: string; enter: (dialog: ProfilesDialog<TestModel>) => Promise<void> }> = [
+		const enterNestedModes: Array<{
+			mode: string;
+			enter: (dialog: { processInput(raw: string): Promise<void> }) => Promise<void>;
+		}> = [
 			{ mode: "browse", enter: async () => {} },
 			{ mode: "search-profiles", enter: dialog => dialog.processInput("/") },
 			{ mode: "rename", enter: dialog => dialog.processInput("e") },
@@ -715,7 +822,7 @@ describe("ProfilesDialog", () => {
 
 		for (const nested of enterNestedModes) {
 			let closed = 0;
-			const dialog = new ProfilesDialog(tui, theme, {
+			const dialog = openDialog({
 				store,
 				settings: testSettings(),
 				models: fakeModels(),
@@ -729,16 +836,17 @@ describe("ProfilesDialog", () => {
 		}
 	});
 
-	test("shows the selection cursor only in the focused pane", async () => {
+	test("keeps the selection cursor in the focused pane across layout changes", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
-		const dialog = new ProfilesDialog(tui, theme, {
+		const terminal = { ...viewport };
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
-		});
+		}, terminal);
 		await dialog.processInput("n");
 		await dialog.processInput("\n");
 
@@ -748,6 +856,16 @@ describe("ProfilesDialog", () => {
 
 		await dialog.processInput("\t");
 		expect(dialog.debugState().panel).toBe("details");
+		cursorLines = dialog.render(100).filter(line => line.includes(">"));
+		expect(cursorLines).toHaveLength(1);
+		expect(cursorLines[0].indexOf(">")).toBeGreaterThan(35);
+
+		terminal.rows = 8;
+		cursorLines = dialog.render(40).filter(line => line.includes(">"));
+		expect(cursorLines).toHaveLength(1);
+		expect(cursorLines[0]).toContain("DEFAULT");
+		expect(dialog.debugState().selectedRole).toBe("default");
+		terminal.rows = 24;
 		cursorLines = dialog.render(100).filter(line => line.includes(">"));
 		expect(cursorLines).toHaveLength(1);
 		expect(cursorLines[0].indexOf(">")).toBeGreaterThan(35);
@@ -763,64 +881,62 @@ describe("ProfilesDialog", () => {
 
 	test("every overlay mode renders within terminal width and height", async () => {
 		const terminal = { rows: 24, columns: 100 };
-		const localTui = { terminal, requestRender: () => {} } as unknown as TUI;
-		const fits = (dialog: ProfilesDialog<TestModel>) => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const settings = testSettings({ global: { default: "provider-a/model-1" } });
+
+		const dialog = openDialog({
+			store,
+			settings,
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		}, terminal);
+		const fits = () => {
 			for (const width of [40, 60, 100]) {
 				const lines = dialog.render(width);
 				expect(lines.length).toBeLessThanOrEqual(terminal.rows);
 				for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 			}
 		};
-		const store = new ProfileStore({ agentDir: dir });
-		await store.load();
-		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 
-		const dialog = new ProfilesDialog(localTui, theme, {
-			store,
-			settings,
-			models: fakeModels(),
-			pi: { setModel: async () => true, setThinkingLevel: () => {} },
-			done: () => {},
-		});
-
-		fits(dialog);
+		fits();
 		await dialog.processInput("n");
 		expect(dialog.debugState().mode).toBe("create-profile");
-		fits(dialog);
+		fits();
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("browse");
-		fits(dialog);
+		fits();
 		await dialog.processInput("/");
 		expect(dialog.debugState().mode).toBe("search-profiles");
-		fits(dialog);
+		fits();
 		await dialog.processInput("\x1b");
 		await dialog.processInput("e");
 		expect(dialog.debugState().mode).toBe("rename");
-		fits(dialog);
+		fits();
 		await dialog.processInput("\x1b");
 		await dialog.processInput("d");
 		expect(dialog.debugState().mode).toBe("confirm-delete");
-		fits(dialog);
+		fits();
 		await dialog.processInput("\x1b");
 		await dialog.processInput("\t");
-		fits(dialog);
+		fits();
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("pick-model");
-		fits(dialog);
+		fits();
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("pick-effort");
-		fits(dialog);
+		fits();
 	});
 
 	test("picker windows follow terminal height and recover selection", async () => {
 		const terminal = { rows: 24, columns: 100 };
-		const localTui = { terminal, requestRender: () => {} } as unknown as TUI;
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		await store.create({ default: "provider-a/model-1" }, "Work");
 		const settings = testSettings({ global: { default: "provider-a/model-1" } });
 		let closed = false;
-		const dialog = new ProfilesDialog(localTui, theme, {
+		const dialog = openDialog({
 			store,
 			settings,
 			models: fakeModels(),
@@ -828,13 +944,13 @@ describe("ProfilesDialog", () => {
 			done: () => {
 				closed = true;
 			},
-		});
+		}, terminal);
 
 		await dialog.processInput("\t");
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("pick-model");
 		terminal.rows = 10;
-		let rendered = dialog.render(60);
+		let rendered = dialog.render(48);
 		expect(rendered.length).toBeLessThanOrEqual(10);
 		expect(rendered.join("\n")).toContain("model-1");
 
@@ -843,7 +959,7 @@ describe("ProfilesDialog", () => {
 		const originalSelector = store.profiles[0]?.models.default;
 
 		terminal.rows = 5;
-		rendered = dialog.render(60);
+		rendered = dialog.render(40);
 		expect(rendered.length).toBeLessThanOrEqual(5);
 		expect(rendered.join("\n")).toContain("Terminal too small");
 		await dialog.processInput("\n");
@@ -851,43 +967,42 @@ describe("ProfilesDialog", () => {
 		expect(store.profiles[0]?.models.default).toBe(originalSelector);
 
 		terminal.rows = 10;
-		rendered = dialog.render(60);
+		rendered = dialog.render(80);
 		expect(rendered.length).toBeLessThanOrEqual(10);
 		expect((dialog.debugState().pickModel as Record<string, unknown>)?.query).toBe("model-2");
 		expect(rendered.join("\n")).toContain("model-2");
 
 		terminal.rows = 5;
-		dialog.render(60);
+		dialog.render(40);
 		await dialog.processInput("\x1b");
 		expect(closed).toBe(true);
 	});
 
 	test("effort list uses available height, keeps selection visible, and restores", async () => {
 		const terminal = { rows: 24, columns: 100 };
-		const localTui = { terminal, requestRender: () => {} } as unknown as TUI;
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		await store.create({ default: "provider-a/model-1" }, "Work");
-		const dialog = new ProfilesDialog(localTui, theme, {
+		const dialog = openDialog({
 			store,
 			settings: testSettings(),
 			models: fakeModels(),
 			pi: { setModel: async () => true, setThinkingLevel: () => {} },
 			done: () => {},
-		});
+		}, terminal);
 
 		await dialog.processInput("\t");
 		await dialog.processInput("\n");
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("pick-effort");
-		let rendered = dialog.render(60);
+		let rendered = dialog.render(100);
 		expect(rendered.length).toBeLessThanOrEqual(24);
 		for (const effort of ["default", "min", "low", "medium", "high", "xhigh", "max"]) {
 			expect(rendered.join("\n")).toContain(effort);
 		}
 
 		terminal.rows = 10;
-		rendered = dialog.render(60);
+		rendered = dialog.render(48);
 		expect(rendered.length).toBeLessThanOrEqual(10);
 		const visibleAtTen = ["default", "min", "low", "medium", "high", "xhigh", "max"].filter(effort =>
 			rendered.join("\n").includes(effort),
@@ -895,7 +1010,8 @@ describe("ProfilesDialog", () => {
 		expect(visibleAtTen.length).toBeLessThanOrEqual(5);
 		for (let i = 0; i < 3; i++) await dialog.processInput("\x1b[B");
 		expect((dialog.debugState().pickEffort as Record<string, unknown>)?.selectedItemLabel).toBe("max");
-		rendered = dialog.render(60);
+		rendered = dialog.render(48);
+		expect(rendered.length).toBeLessThanOrEqual(10);
 		expect(rendered.join("\n")).toContain("max");
 
 		const setModel = store.setModel.bind(store);
@@ -904,7 +1020,7 @@ describe("ProfilesDialog", () => {
 		};
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("pick-effort");
-		rendered = dialog.render(60);
+		rendered = dialog.render(48);
 		expect(rendered.length).toBeLessThanOrEqual(10);
 		expect(rendered.join("\n")).toContain("effort refused for test");
 		const visibleWithStatus = ["default", "min", "low", "medium", "high", "xhigh", "max"].filter(effort =>
@@ -913,12 +1029,15 @@ describe("ProfilesDialog", () => {
 		expect(visibleWithStatus.length).toBeLessThanOrEqual(4);
 
 		terminal.rows = 24;
-		rendered = dialog.render(60);
+		rendered = dialog.render(100);
 		expect(rendered.length).toBeLessThanOrEqual(24);
 		expect((dialog.debugState().pickEffort as Record<string, unknown>)?.selectedItemLabel).toBe("max");
 		for (const effort of ["default", "min", "low", "medium", "high", "xhigh", "max"]) {
 			expect(rendered.join("\n")).toContain(effort);
 		}
 		store.setModel = setModel;
+		await dialog.processInput("\n");
+		expect(dialog.debugState().mode).toBe("browse");
+		expect(store.profiles[0]?.models.default).toBe("provider-a/model-1:max");
 	});
 });

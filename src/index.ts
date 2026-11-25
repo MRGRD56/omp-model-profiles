@@ -1,11 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { KeyId } from "@oh-my-pi/pi-tui";
+import type { KeyId } from "@oh-my-pi/pi-coding-agent/config/keybindings/key-id";
+import { createRoot } from "@oh-my-pi/pi-tui";
 import { LoadingProfilesDialog } from "./loading-profiles-dialog";
 import { createRoleModelCatalog } from "./model-catalog";
 import { ProfileStore } from "./profile-store";
 import { ProfilesDialog } from "./profiles-dialog";
 
-// OMP 18.1.11 does not use Ctrl+Alt+P for a built-in action.
 const DEFAULT_PROFILE_SHORTCUT: KeyId = "ctrl+alt+p";
 
 function profileShortcut(pi: ExtensionAPI): KeyId {
@@ -39,9 +39,10 @@ async function openProfiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 		ctx.ui.notify("/profiles is available in TUI mode", "warning");
 		return;
 	}
-	await ctx.ui.custom(
-		(tui, theme, _keybindings, done) =>
-			new LoadingProfilesDialog(tui, theme, {
+	let dispose: (() => void) | undefined;
+	try {
+		await ctx.ui.custom((ui, theme, _keybindings, done) => createRoot(disposeRoot => {
+			const dialog = new LoadingProfilesDialog(ui, theme, {
 				done: () => done(undefined),
 				onError: error => {
 					const message = error instanceof Error ? error.message : String(error);
@@ -50,26 +51,25 @@ async function openProfiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 				load: async () => {
 					const store = new ProfileStore();
 					await store.load();
-					return new ProfilesDialog(tui, theme, {
+					const settings = pi.pi.settings;
+					return new ProfilesDialog(ui, theme, {
 						store,
-						settings: pi.pi.settings,
-						models: createRoleModelCatalog(pi.pi.settings, ctx.modelRegistry),
+						settings,
+						models: createRoleModelCatalog(settings, ctx.modelRegistry),
 						pi,
 						done: () => done(undefined),
 					});
 				},
-			}),
-		{
-			overlay: true,
-			overlayOptions: {
-				anchor: "bottom-center",
-				width: "100%",
-				maxHeight: "100%",
-				margin: 0,
-				fullscreen: true,
-			},
-		},
-	);
+			});
+			dispose = () => {
+				disposeRoot();
+				dialog.dispose();
+			};
+			return dialog.view();
+		}), { overlay: true, fullscreen: true });
+	} finally {
+		dispose?.();
+	}
 }
 
 export default function (pi: ExtensionAPI): void {

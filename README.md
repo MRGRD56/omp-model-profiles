@@ -8,7 +8,7 @@ An [Oh My Pi](https://github.com/can1357/oh-my-pi) extension for saving and swit
 
 - Save the current primary model assignments and ordered retry fallback chains for roles as a named profile.
 - Apply a complete profile in one action.
-- Edit primary and fallback models with OMP's model browser, and change their reasoning effort without reselecting the model.
+- Edit primary and fallback models with a searchable OMP picker, and change their reasoning effort without reselecting the model.
 - Pick models OMP accepts for the role, including image, speech, and dictation models, and any model kind a future OMP release adds.
 - Rename, duplicate, search, and delete profiles.
 - Support built-in and custom OMP roles without maintaining a fixed role list.
@@ -17,7 +17,8 @@ An [Oh My Pi](https://github.com/can1357/oh-my-pi) extension for saving and swit
 
 ## Requirements
 
-- Oh My Pi 18.3.1 or newer
+- OMP 19.2.x (minimum 19.2.0), in terminal mode. Tern's native view is not verified.
+- For an older OMP with the legacy TUI, use extension [v0.4.0](https://github.com/MRGRD56/omp-model-profiles/tree/v0.4.0).
 
 ## Installation
 
@@ -42,6 +43,14 @@ omp plugin install github:MRGRD56/omp-model-profiles --force
 ```
 
 Restart OMP and verify `/profiles`. Stored profiles in `model-profiles.yml` are user data and are never removed or rewritten by an update.
+
+Version 0.5.0 requires OMP's new TUI. Update OMP to a compatible 19.2.x version before installing the new extension. To roll back, install the previous extension with a compatible older OMP:
+
+```sh
+omp plugin install "github:MRGRD56/omp-model-profiles#v0.4.0" --force
+```
+
+For a linked checkout, link a checkout of the required tag instead. Restart OMP after either route. Both extension versions read the same `model-profiles.yml` (schema v1); leave it in place.
 
 ## Usage
 
@@ -93,19 +102,18 @@ Profiles are stored in `model-profiles.yml` inside the active OMP agent director
 
 ## Development
 
-Compiled OMP 18.6.0 exposes only part of its `@oh-my-pi/*` package graph to extensions: package roots, the `pi-coding-agent` config/modes/utils subpaths, and the `pi-catalog` subpaths. `@oh-my-pi/pi-tui/thinking` and `@oh-my-pi/pi-tui/overlays/model-selector` are not exposed, and neither is `@oh-my-pi/pi-agent-core/thinking`.
+OMP 19.2 replaced the old pi-tui API under the same package name. The extension uses the host's reactive JSX runtime, theme and widgets. The native `/models` screen is private; the profile picker shares OMP's model-list and search helpers, but shows only the candidates for the role being edited.
 
 The extension therefore ships a compiled entrypoint, `src/extension.js`, built from the authored source `src/index.ts` by `scripts/build.ts`:
 
-- The two unavailable `pi-tui` modules are inlined from the installed upstream package.
-- Their `@oh-my-pi/pi-agent-core/thinking` import is rewritten to the exposed `@oh-my-pi/pi-agent-core` root, which re-exports `ThinkingLevel`. No local copy of the enum is embedded.
-- Every other host import stays external and is resolved by OMP at runtime, so the extension never bundles a second copy of the host runtime.
-- Missing upstream source modules fail the build; typechecking verifies the APIs used by the authored source.
+- `scripts/build.ts` allows only host imports available in the compiled OMP binary.
+- The unavailable `thinking/levels` module is inlined from pinned OMP 19.2.0 sources. The build rewrites its enum import to the host's `@oh-my-pi/pi-agent-core` root; it does not bundle a duplicate enum or UI runtime.
+- Keep the OMP development dependencies pinned together. Check any new host import against the official binary with a clean installation, not just against npm's exports or `tsc`.
 
 From the repository root:
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run build      # regenerate src/extension.js
 bun run typecheck  # builds first, then runs tsc --noEmit
 bun test
@@ -113,6 +121,4 @@ bun test
 
 `src/extension.js` is a committed build artifact and must be regenerated after any source change; do not edit it by hand. Local development uses `omp plugin link .`, which resolves the manifest entrypoint `./src/extension.js`. Rebuild and start a fresh OMP session after edits.
 
-The compiled entrypoint has been smoke-tested in OMP 18.13.1: opening `/profiles`, navigating roles, selecting models and reasoning effort, and role-scoped selection for the `image` and `speech` roles. The role metadata APIs used for that filtering exist from OMP 18.3.1, the declared minimum.
-
-Role fallback editing and application have been smoke-tested in OMP 18.3.1 and 19.0.1. On 19.0.1, the applied role chain is also visible in OMP's native `/models`.
+Before release, smoke-test the compiled entrypoint in a fresh OMP 19.2.x terminal with both `omp plugin link .` and a clean GitHub installation. Exercise the command and shortcut, wide and compact layouts, model selection and fallback editing, and Apply in both storage modes.

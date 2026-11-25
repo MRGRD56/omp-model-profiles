@@ -16,10 +16,11 @@ The active profile indicator is derived by comparing the current settings with e
 ## Project layout
 
 - `src/index.ts` is the authored entrypoint: it registers the command and shortcut and opens the TUI.
-- `src/profiles-dialog.ts` owns rendering, keyboard input, profile actions, model selection, and effort selection.
+- `src/profiles-dialog.ts` owns modes, keyboard actions, profile edits, model selection, and effort selection. `src/profiles-view.tsx` owns the retained nodes and terminal layout.
 - `src/profile-store.ts` validates and persists the versioned YAML profile file.
 - `src/apply-profile.ts` resolves selectors, updates the selected settings layer, flushes settings, and switches the active session model when required.
 - `src/roles.ts` obtains ordered role IDs, display names, tags, and current assignments from OMP.
+- `src/model-catalog.ts` selects and resolves role-scoped models; `src/model-selector.ts` interprets an effort suffix without rewriting the stored selector.
 - `src/extension.js` is the compiled entrypoint OMP loads, built from `src/index.ts` by `scripts/build.ts`. It is a committed build artifact; do not edit it by hand.
 - `test/` contains behavior-focused Bun tests and test settings helpers.
 - `docs/` contains public documentation assets.
@@ -57,7 +58,7 @@ User profile data lives outside this repository. Relinking, upgrading, or reinst
 
 ## OMP integration contracts
 
-Minimum supported OMP version: 18.3.1.
+Supported host series: OMP 19.2.x; minimum and pinned development version: 19.2.0. Legacy OMP uses the extension's `v0.4.0` rollback tag, with the same schema v1 profile file.
 
 Use these upstream APIs directly:
 
@@ -67,22 +68,18 @@ Use these upstream APIs directly:
   - `roleCandidatePool(role, settings, registry)`
 - `@oh-my-pi/pi-coding-agent/config/model-settings`
   - `cfgModelRoleStorage.get(settings)`
-- `@oh-my-pi/pi-tui/overlays/model-selector`
+- `@oh-my-pi/pi-coding-agent/config/model-selector`
   - `parseModelString`
+  - `splitUpstreamRouting`
 - `@oh-my-pi/pi-coding-agent/config/settings`
-  - `Settings.setModelRole`
-  - `Settings.setProjectModelRole`
-  - `Settings.clearProjectModelRole`
+  - `Settings.replaceModelRoles` and `Settings.previewModelRoles` for the selected layer
   - `Settings.flush`
 - `@oh-my-pi/pi-coding-agent/modes/model-browser-source`
   - `createModelBrowserSource`
   - `resolveRoleValue(selector, models)`
-- `@oh-my-pi/pi-coding-agent`
-  - `buildBrowserItems`
-  - `ModelBrowser`
-  - `setThemeInstance`
-  - `sortModelItems`
-- `@oh-my-pi/pi-tui/thinking`
+- `@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser`
+  - `buildBrowserItems`, `sortModelItems`, `buildSearchAffinity`, `ModelItemRanker`, `ModelSearchIndex`
+- `@oh-my-pi/pi-coding-agent/thinking/levels` (inlined at build time)
   - `AUTO_THINKING`
   - `getThinkingLevelMetadata`
 - `@oh-my-pi/pi-coding-agent/utils/atomic-file`
@@ -97,14 +94,11 @@ Missing exports are compatibility failures. Do not add local fallback implementa
 
 OMP loads `src/extension.js`, built from `src/index.ts` by `scripts/build.ts`. Authored source keeps importing the OMP APIs listed above directly; keep those imports as they are.
 
-The OMP runtime does not expose its whole `@oh-my-pi/*` package graph to extensions. `@oh-my-pi/pi-tui/thinking`, `@oh-my-pi/pi-tui/overlays/model-selector`, and `@oh-my-pi/pi-agent-core/thinking` are unavailable at runtime, so the build:
+OMP 19.2 keeps the `@oh-my-pi/pi-tui` name but replaces the old component API. Keep its JSX runtime, theme, nodes and terminal widgets external. Do not import or bundle the private `/models` TSX screen.
 
-- inlines the two unavailable `pi-tui` leaf modules from the installed upstream package, and
-- rewrites their `@oh-my-pi/pi-agent-core/thinking` import to the exposed `@oh-my-pi/pi-agent-core` root, which re-exports `ThinkingLevel`. Never embed a local copy of that enum.
+The compiled host does not expose `@oh-my-pi/pi-coding-agent/thinking/levels`. The build inlines only that pinned upstream leaf and rewrites its internal `@oh-my-pi/pi-agent-core/thinking` import to the exposed agent-core root. Never copy the enum or the metadata table.
 
-Every other host import stays external and is resolved by OMP at runtime. Do not import additional unexposed host modules, do not convert the inlined modules back into bare runtime imports, and do not add fallback implementations. If an upstream module or export moves or disappears, the build must fail explicitly instead of shipping a broken or fallback entrypoint.
-
-Development OMP packages are pinned to exact `18.6.0` versions so the compiled entrypoint is built deterministically against a known upstream source tree. The supported host floor stays `>=18.3.1` in `peerDependencies`; do not raise it without verifying the APIs against the real host.
+`scripts/build.ts` checks an explicit runtime import allowlist. Missing upstream source/exports must fail rather than silently falling back. When changing upstream APIs, check availability in the official binary with no extension dev dependencies present.
 
 Role handling must remain dynamic:
 
@@ -135,7 +129,7 @@ When changing the UI:
 - Preserve keyboard-only operation.
 - Keep destructive actions behind confirmation.
 - Surface storage, resolution, and settings failures in the dialog without closing it.
-- Reuse OMP's native model browser and thinking-effort metadata rather than recreating model lists.
+- Use OMP's native picker and input nodes, role-scoped model browser helpers, and thinking-effort metadata. Verify the two-panel and compact layouts in a real terminal; PTY success does not verify Tern's native view.
 
 ## Development workflow
 

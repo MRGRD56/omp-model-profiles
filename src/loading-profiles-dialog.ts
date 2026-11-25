@@ -1,19 +1,20 @@
-import {
-	matchesKey,
-	padding,
-	truncateToWidth,
-	visibleWidth,
-	type Component,
-	type Theme,
-	type TUI,
-} from "@oh-my-pi/pi-tui";
+import type { ExtensionTheme, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
+import { type JSXNode, type KeyEvent, type PasteEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
 const DEFAULT_LOADING_DELAY_MS = 600;
 const SPINNER_INTERVAL_MS = 120;
 const PANEL_WIDTH = 52;
 
+export interface LoadedProfilesView {
+	view(): JSXNode;
+	onKey(event: KeyEvent): boolean;
+	onPaste(event: PasteEvent): boolean;
+	dispose(): void;
+}
+
 export interface LoadingProfilesDialogDeps {
-	load: () => Promise<Component>;
+	load: () => Promise<LoadedProfilesView>;
 	done: () => void;
 	onError: (error: unknown) => void;
 	scheduleLoading?: (show: () => void, delayMs: number) => () => void;
@@ -21,44 +22,44 @@ export interface LoadingProfilesDialogDeps {
 
 function fit(text: string, width: number): string {
 	if (width <= 0) return "";
-	const clipped = truncateToWidth(text, width);
-	return clipped + padding(Math.max(0, width - visibleWidth(clipped)));
+	return truncate(text, width, "…", true);
 }
 
-export class LoadingProfilesDialog implements Component {
-	debugId = "loading-profiles-dialog";
-
-	readonly #tui: TUI;
-	readonly #theme: Theme;
+export class LoadingProfilesDialog {
+	readonly #ui: Pick<ExtensionUiHost, "size" | "requestRender">;
+	readonly #theme: ExtensionTheme;
 	readonly #deps: LoadingProfilesDialogDeps;
-	readonly #spinnerFrames: readonly string[];
 	#started = false;
 	#loadImmediate: NodeJS.Immediate | undefined;
 	#cancelLoadingDelay: (() => void) | undefined;
 	#spinnerTimer: NodeJS.Timeout | undefined;
-	#spinnerIndex = 0;
-	#showLoading = false;
-	#dialog: Component | undefined;
+	readonly #spinnerIndex = signal<number | undefined>(undefined);
+	readonly #dialog = signal<LoadedProfilesView | undefined>(undefined);
 	#disposed = false;
 
-	constructor(tui: TUI, theme: Theme, deps: LoadingProfilesDialogDeps) {
-		this.#tui = tui;
+	constructor(ui: Pick<ExtensionUiHost, "size" | "requestRender">, theme: ExtensionTheme, deps: LoadingProfilesDialogDeps) {
+		this.#ui = ui;
 		this.#theme = theme;
 		this.#deps = deps;
-		this.#spinnerFrames = theme.getSpinnerFrames("activity");
 	}
 
-	handleInput(data: string): void {
-		if (this.#disposed) return;
-		if (this.#dialog) {
-			this.#dialog.handleInput?.(data);
-			return;
-		}
-		if (data === "\x1b" || matchesKey(data, "escape") || matchesKey(data, "esc") || matchesKey(data, "ctrl+c")) {
-			this.#disposed = true;
-			this.#clearTimers();
+	view(): UiNode {
+		return new UiNode("col", {
+			children: () => this.#dialog()?.view() ?? new UiNode("canvas", { paint: (width: number) => this.render(width) }),
+			onKey: (event: KeyEvent) => this.onKey(event),
+			onPaste: (event: PasteEvent) => this.#dialog.peek()?.onPaste(event) ?? true,
+		});
+	}
+
+	onKey(event: KeyEvent): boolean {
+		if (this.#disposed || event.kind === "release") return true;
+		const dialog = this.#dialog.peek();
+		if (dialog) return dialog.onKey(event);
+		if (event.id === "escape" || event.id === "ctrl+c") {
+			this.dispose();
 			this.#deps.done();
 		}
+		return true;
 	}
 
 	render(width: number): readonly string[] {
@@ -72,14 +73,18 @@ export class LoadingProfilesDialog implements Component {
 				this.#startLoading();
 			});
 		}
-		if (this.#dialog) return this.#dialog.render(width);
-		if (!this.#showLoading) return [];
+		const spinnerIndex = this.#spinnerIndex();
+		if (this.#disposed || spinnerIndex === undefined) return [];
+		const height = this.#ui.size().rows;
+		if (height <= 0 || width <= 0) return [];
+		const frames = this.#theme.symbols.activityFrames;
+		const spinner = frames[spinnerIndex % Math.max(1, frames.length)] ?? "·";
+		if (height < 7 || width < 12) return [truncate(`${spinner} Loading model profiles…`, width)];
 
-		const panelWidth = Math.max(12, Math.min(PANEL_WIDTH, width));
-		const innerWidth = Math.max(0, panelWidth - 4);
-		const box = this.#theme.boxRound;
-		const spinner = this.#spinnerFrames[this.#spinnerIndex % Math.max(1, this.#spinnerFrames.length)] ?? "·";
-		const title = truncateToWidth(" Model Profiles ", Math.max(0, panelWidth - 4));
+		const panelWidth = Math.min(PANEL_WIDTH, width);
+		const innerWidth = panelWidth - 4;
+		const box = this.#theme.symbols.box;
+		const title = truncate(" Model Profiles ", innerWidth);
 		const topFill = Math.max(0, panelWidth - 3 - visibleWidth(title));
 		const lines = [
 			this.#theme.fg("border", box.topLeft + box.horizontal) +
@@ -92,27 +97,22 @@ export class LoadingProfilesDialog implements Component {
 			`${this.#theme.fg("border", box.vertical)} ${fit(this.#theme.fg("dim", "Esc / Ctrl+C close"), innerWidth)} ${this.#theme.fg("border", box.vertical)}`,
 			this.#theme.fg("border", box.bottomLeft + box.horizontal.repeat(Math.max(0, panelWidth - 2)) + box.bottomRight),
 		];
-		const left = padding(Math.max(0, Math.floor((width - panelWidth) / 2)));
-		const visibleLines = lines.slice(0, this.#tui.terminal.rows);
-		const top = Math.max(0, Math.floor((this.#tui.terminal.rows - visibleLines.length) / 2));
-		const bottom = Math.max(0, this.#tui.terminal.rows - top - visibleLines.length);
+		const left = " ".repeat(Math.floor((width - panelWidth) / 2));
+		const top = Math.floor((height - lines.length) / 2);
+		const bottom = height - top - lines.length;
 		return [
 			...Array.from({ length: top }, () => ""),
-			...visibleLines.map(line => left + line),
+			...lines.map(line => left + line),
 			...Array.from({ length: bottom }, () => ""),
 		];
-	}
-
-	invalidate(): void {
-		this.#dialog?.invalidate?.();
 	}
 
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		this.#clearTimers();
-		this.#dialog?.dispose?.();
-		this.#dialog = undefined;
+		this.#dialog.peek()?.dispose();
+		this.#dialog.set(undefined);
 	}
 
 	#startLoading(): void {
@@ -129,29 +129,28 @@ export class LoadingProfilesDialog implements Component {
 	}
 
 	#beginLoadingScreen(): void {
-		if (this.#disposed || this.#dialog) return;
-		this.#showLoading = true;
+		if (this.#disposed || this.#dialog.peek()) return;
+		this.#spinnerIndex.set(0);
 		this.#spinnerTimer = setInterval(() => {
-			this.#spinnerIndex++;
-			this.#tui.requestRender();
+			this.#spinnerIndex.set((this.#spinnerIndex.peek() ?? 0) + 1);
+			this.#ui.requestRender();
 		}, SPINNER_INTERVAL_MS);
-		this.#tui.requestRender();
+		this.#ui.requestRender();
 	}
 
-	#finishLoading(dialog: Component): void {
+	#finishLoading(dialog: LoadedProfilesView): void {
 		if (this.#disposed) {
-			dialog.dispose?.();
+			dialog.dispose();
 			return;
 		}
 		this.#clearTimers();
-		this.#dialog = dialog;
-		this.#tui.requestRender();
+		this.#dialog.set(dialog);
+		this.#ui.requestRender();
 	}
 
 	#failLoading(error: unknown): void {
 		if (this.#disposed) return;
-		this.#disposed = true;
-		this.#clearTimers();
+		this.dispose();
 		this.#deps.onError(error);
 		this.#deps.done();
 	}

@@ -1,13 +1,13 @@
 import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { lookup, type AnySetting } from "@oh-my-pi/pi-coding-agent/config/registry";
-import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { selectorThinkingLevel } from "./model-selector";
 import type { ModelProfile } from "./profile-store";
-import { orderedRoleIds } from "./roles";
 
 /** A thinking selector excluding the `auto` sentinel (what `setThinkingLevel` accepts). */
-export type ConcreteThinkingLevel = Exclude<ConfiguredThinkingLevel, typeof AUTO_THINKING>;
+export type ConcreteThinkingLevel = ThinkingLevel;
 
 /** Minimal resolved-model shape needed to display and switch a model. */
 export interface ModelRef {
@@ -165,29 +165,10 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 		return { storage, ok: false, unavailableRoles: [...unavailable], switchedDefault: false };
 	}
 
-	const roles = new Set(Object.keys(snapshotLayerModelRoles(settings, storage)));
-	for (const role of orderedRoleIds(settings, profile.models)) roles.add(role);
-
 	const fallbackUpdate = prepareRoleFallbackChains(settings, fallbackChains);
 	if (fallbackUpdate) fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
 
-	if (storage === "global") {
-		for (const role of roles) {
-			settings.setModelRole(role, Object.hasOwn(profile.models, role) ? profile.models[role] : undefined);
-		}
-	} else {
-		// No whole-project setter exists in OMP; clear stale project roles and
-		// set the profile's own keys, so previous assignments never survive a
-		// profile switch.
-		for (const role of roles) {
-			const value = Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
-			if (value !== undefined && value.length > 0) {
-				settings.setProjectModelRole(role, value);
-			} else {
-				settings.clearProjectModelRole(role);
-			}
-		}
-	}
+	settings.replaceModelRoles(profile.models);
 
 	await settings.flush();
 
@@ -203,11 +184,7 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 			if (ok) {
 				switchedDefault = true;
 				defaultModel = `${model.provider}/${model.id}`;
-				const level = parseModelString(defaultSelector, {
-					allowMaxSuffix: true,
-					allowAutoAlias: true,
-					isLiteralModelId: (provider, id) => provider === model.provider && id === model.id,
-				})?.thinkingLevel;
+				const level = selectorThinkingLevel(defaultSelector, model);
 				if (level !== undefined && level !== AUTO_THINKING) {
 					session.setThinkingLevel(level);
 				}

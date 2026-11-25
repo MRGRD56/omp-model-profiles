@@ -405,6 +405,23 @@ describe("applyProfile", () => {
 		expect(outcome.defaultModel).toBe("openai-codex/gpt-5.6-luna");
 		expect(recorded.thinkingLevel()).toBe("max");
 	});
+
+	test.each([
+		["provider/model@upstream:off", "model", "off"],
+		["provider/model@upstream:high", "model", "high"],
+		["provider/model:max", "model:max", undefined],
+		["provider/model:literal@upstream:auto", "model:literal", undefined],
+	])("preserves exact selector %s and applies only its concrete effort", async (selector, id, effort) => {
+		const settings = testSettings();
+		const recorded = session();
+		const model = { provider: "provider", id };
+		const outcome = await applyProfile(profile({ default: selector }), settings, resolvingModels(() => model), recorded.api);
+
+		expect(settings.getModelRole("default")).toBe(selector);
+		expect(outcome.switchedDefault).toBe(true);
+		expect(recorded.calls).toEqual([model]);
+		expect(recorded.thinkingLevel()).toBe(effort);
+	});
 });
 
 describe("snapshotRoleFallbackChains", () => {

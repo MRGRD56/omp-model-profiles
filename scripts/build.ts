@@ -1,16 +1,9 @@
 /**
  * Builds the compiled OMP extension entrypoint declared in `package.json` (`src/extension.js`).
  *
- * OMP executes extensions inside its own compiled runtime, which only exposes part of its
- * `@oh-my-pi/*` package graph: package roots, the `pi-coding-agent` config/modes/utils
- * wildcards, and the `pi-catalog` subpaths. `@oh-my-pi/pi-tui/thinking` and
- * `@oh-my-pi/pi-tui/overlays/model-selector` are not exposed, so their upstream sources are
- * inlined from the installed package. Those sources import `@oh-my-pi/pi-agent-core/thinking`,
- * which is not exposed either, so the inlined copies are rewritten to the exposed
- * `@oh-my-pi/pi-agent-core` root that re-exports `ThinkingLevel`.
- *
- * All other host imports stay external and are resolved by OMP at runtime; the extension never
- * bundles a second copy of the host runtime. An unavailable host API fails the build explicitly.
+ * The binary provides the shared JSX runtime, UI widgets and model services. Only
+ * the pinned coding-agent thinking metadata leaf is absent from its import map.
+ * Inline that leaf, keeping the host's ThinkingLevel and all other host modules external.
  */
 import * as path from "node:path";
 
@@ -18,55 +11,58 @@ const repoRoot = path.resolve(import.meta.dir, "..");
 const entrypoint = path.join(repoRoot, "src", "index.ts");
 const outfile = path.join(repoRoot, "src", "extension.js");
 
-/** pi-tui modules the OMP runtime does not expose; inlined from the installed upstream package. */
-const INLINED_MODULES: readonly string[] = [
-	"@oh-my-pi/pi-tui/thinking",
-	"@oh-my-pi/pi-tui/overlays/model-selector",
-];
-
-/** Deep host module the inlined sources import but the OMP runtime does not expose. */
+const THINKING_METADATA = "@oh-my-pi/pi-coding-agent/thinking/levels";
+const THINKING_SOURCE = /@oh-my-pi[\\/]pi-coding-agent[\\/]src[\\/]thinking[\\/]levels\.ts$/;
 const AGENT_CORE_THINKING = "@oh-my-pi/pi-agent-core/thinking";
-/** Exposed host root that re-exports everything the inlined sources need from the module above. */
 const AGENT_CORE_ROOT = "@oh-my-pi/pi-agent-core";
 
-/** Resolved files backing {@link INLINED_MODULES}. */
-const INLINED_SOURCE_FILE = /@oh-my-pi[\\/]pi-tui[\\/]src[\\/](?:thinking|overlays[\\/]model-selector)\.ts$/;
+// Runtime imports from the compiled host's import map, not npm's broader exports map.
+const hostImports = new Set([
+	AGENT_CORE_ROOT,
+	"@oh-my-pi/pi-catalog/effort",
+	"@oh-my-pi/pi-catalog/model-thinking",
+	"@oh-my-pi/pi-catalog/models",
+	"@oh-my-pi/pi-coding-agent",
+	"@oh-my-pi/pi-coding-agent/config/model-roles",
+	"@oh-my-pi/pi-coding-agent/config/model-selector",
+	"@oh-my-pi/pi-coding-agent/config/model-settings",
+	"@oh-my-pi/pi-coding-agent/config/registry",
+	"@oh-my-pi/pi-coding-agent/modes/model-browser-source",
+	"@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser",
+	"@oh-my-pi/pi-coding-agent/session/settings",
+	"@oh-my-pi/pi-coding-agent/utils/atomic-file",
+	"@oh-my-pi/pi-tui",
+	"@oh-my-pi/pi-tui/jsx-runtime",
+	"@oh-my-pi/pi-tui/term/paint",
+	"@oh-my-pi/pi-tui/term/widgets",
+	"@oh-my-pi/pi-tui/text/width",
+	"@oh-my-pi/pi-utils",
+]);
 
 const hostModules: Bun.BunPlugin = {
 	name: "omp-host-modules",
 	setup(build) {
 		build.onResolve({ filter: /^@oh-my-pi\// }, args => {
-			if (INLINED_MODULES.includes(args.path)) {
-				// Resolved from the installed upstream package and inlined by the default loader.
-				return undefined;
-			}
-			if (args.path === AGENT_CORE_THINKING) {
-				// Never bundle or import this deep path: the host runtime does not expose it.
-				throw new Error(
-					`Unexpected import of ${AGENT_CORE_THINKING}; the inlined pi-tui sources must be rewritten to ${AGENT_CORE_ROOT}.`,
-				);
-			}
-			// Every other host module is provided by the OMP runtime.
+			if (args.path === THINKING_METADATA) return undefined;
+			if (!hostImports.has(args.path)) throw new Error(`Unverified OMP runtime import: ${args.path}`);
 			return { path: args.path, external: true };
 		});
 
-		// Bun preserves the original specifier of an external import, so rewrite the inlined sources.
-		build.onLoad({ filter: INLINED_SOURCE_FILE }, async args => ({
-			contents: (await Bun.file(args.path).text()).replaceAll(
-				`"${AGENT_CORE_THINKING}"`,
-				`"${AGENT_CORE_ROOT}"`,
-			),
-			loader: "ts" as const,
-		}));
+		build.onLoad({ filter: THINKING_SOURCE }, async ({ path: sourcePath }) => {
+			const source = await Bun.file(sourcePath).text();
+			const upstreamImport = JSON.stringify(AGENT_CORE_THINKING);
+			if (!source.includes(upstreamImport)) throw new Error(`Unexpected thinking metadata imports: ${sourcePath}`);
+			return { contents: source.replaceAll(upstreamImport, JSON.stringify(AGENT_CORE_ROOT)), loader: "ts" };
+		});
 	},
 };
 
 const result = await Bun.build({
 	entrypoints: [entrypoint],
-	outdir: path.dirname(outfile),
-	naming: path.basename(outfile),
 	target: "bun",
 	format: "esm",
+	define: { "process.env.NODE_ENV": JSON.stringify("production") },
+	metafile: true,
 	plugins: [hostModules],
 });
 
@@ -77,12 +73,16 @@ if (!result.success) {
 	throw new Error("Build failed.");
 }
 
-const bundle = await Bun.file(outfile).text();
-const unresolved = [...INLINED_MODULES, AGENT_CORE_THINKING].filter(specifier =>
-	bundle.includes(`"${specifier}"`),
-);
-if (unresolved.length > 0) {
-	throw new Error(`Compiled entrypoint still imports host modules OMP does not expose: ${unresolved.join(", ")}`);
+const [bundle] = result.outputs;
+const metadata = result.metafile;
+if (result.outputs.length !== 1 || !bundle || !metadata) throw new Error("Expected one compiled entrypoint");
+for (const input of Object.values(metadata.inputs)) {
+	for (const { path: specifier, external } of input.imports) {
+		if (external && specifier.startsWith("@oh-my-pi/") && !hostImports.has(specifier)) {
+			throw new Error(`Compiled entrypoint contains an unverified host import: ${specifier}`);
+		}
+	}
 }
+await Bun.write(outfile, bundle);
 
 console.log(`Built ${path.relative(repoRoot, outfile)} (${Bun.file(outfile).size} bytes).`);
