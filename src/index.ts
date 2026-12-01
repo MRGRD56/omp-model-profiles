@@ -1,3 +1,4 @@
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { KeyId } from "@oh-my-pi/pi-coding-agent/config/keybindings/key-id";
 import { createRoot } from "@oh-my-pi/pi-tui";
@@ -56,7 +57,11 @@ async function openProfiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 						store,
 						settings,
 						models: createRoleModelCatalog(settings, ctx.modelRegistry),
-						pi,
+						pi: {
+							setModel: model => pi.setModel(model),
+							// OMP's extension types omit "auto"; the TUI forwards it unchanged to AgentSession.
+							setThinkingLevel: level => pi.setThinkingLevel(level as ThinkingLevel),
+						},
 						done: () => done(undefined),
 					});
 				},

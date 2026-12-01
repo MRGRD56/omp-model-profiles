@@ -508,6 +508,7 @@ class ProfileStore {
 }
 
 // src/profiles-dialog.ts
+import { getSupportedEfforts as getSupportedEfforts2 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { cfgModelProviderOrder, cfgModelRoleStorage as cfgModelRoleStorage2 } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { splitUpstreamRouting as splitUpstreamRouting2 } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
@@ -576,6 +577,14 @@ function getThinkingLevelMetadata(level) {
   return THINKING_LEVEL_METADATA[level];
 }
 var AUTO_THINKING = "auto";
+var AUTO_THINKING_METADATA = {
+  value: AUTO_THINKING,
+  label: "auto",
+  description: "Auto-detect per prompt"
+};
+function getConfiguredThinkingLevelMetadata(level) {
+  return level === AUTO_THINKING ? AUTO_THINKING_METADATA : getThinkingLevelMetadata(level);
+}
 
 // src/profiles-dialog.ts
 import { createRoot, signal as signal3 } from "@oh-my-pi/pi-tui";
@@ -717,9 +726,8 @@ async function applyProfile(profile, settings, models, session) {
         switchedDefault = true;
         defaultModel = `${model.provider}/${model.id}`;
         const level = selectorThinkingLevel(defaultSelector, model);
-        if (level !== undefined && level !== AUTO_THINKING) {
+        if (level !== undefined)
           session.setThinkingLevel(level);
-        }
       } else {
         warning = "Profile saved, but the session model could not be switched";
       }
@@ -1511,7 +1519,7 @@ class ProfilesDialog {
     const pick = this.#pick;
     if (!pick)
       return;
-    if (pick.fallbackIndex !== undefined || !item.model.reasoning || !item.model.thinking?.efforts.length) {
+    if (pick.fallbackIndex !== undefined || !item.model.reasoning) {
       this.#saveSelector(item.selector);
     } else
       this.#openEffort(item, "pick-model");
@@ -1546,7 +1554,11 @@ class ProfilesDialog {
     }];
     if (direct)
       options.push({ id: OFF_EFFORT, label: "off", detail: "No reasoning" });
-    for (const effort of item.model.thinking?.efforts ?? []) {
+    if (!fallback && !item.model.thinking?.unverified) {
+      const { label, description } = getConfiguredThinkingLevelMetadata(AUTO_THINKING);
+      options.push({ id: AUTO_THINKING, label, detail: description });
+    }
+    for (const effort of getSupportedEfforts2(item.model)) {
       const { label, description } = getThinkingLevelMetadata(effort);
       options.push({ id: effort, label, detail: description.replace(/\s*\([^)]*\btokens?\b[^)]*\)/i, "").trim() });
     }
@@ -1853,7 +1865,10 @@ async function openProfiles(pi, ctx) {
             store,
             settings,
             models: createRoleModelCatalog(settings, ctx.modelRegistry),
-            pi,
+            pi: {
+              setModel: (model) => pi.setModel(model),
+              setThinkingLevel: (level) => pi.setThinkingLevel(level)
+            },
             done: () => done(undefined)
           });
         }

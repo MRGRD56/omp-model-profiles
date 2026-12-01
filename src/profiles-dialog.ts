@@ -1,3 +1,4 @@
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgModelProviderOrder, cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { splitUpstreamRouting } from "@oh-my-pi/pi-coding-agent/config/model-selector";
@@ -10,7 +11,7 @@ import {
 	sortModelItems,
 	type ModelBrowserItem,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
-import { getThinkingLevelMetadata } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { createRoot, signal, type JSXNode, type KeyEvent, type PasteEvent } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import { applyProfile, isProfileActive, snapshotLayerModelRoles, snapshotRoleFallbackChains, type ApplySession } from "./apply-profile";
@@ -413,7 +414,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 	#chooseModel(item: ModelBrowserItem): void {
 		const pick = this.#pick;
 		if (!pick) return;
-		if (pick.fallbackIndex !== undefined || !item.model.reasoning || !item.model.thinking?.efforts.length) {
+		if (pick.fallbackIndex !== undefined || !item.model.reasoning) {
 			this.#saveSelector(item.selector);
 		} else this.#openEffort(item, "pick-model");
 	}
@@ -443,7 +444,12 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 			detail: fallback ? "Inherit the primary model's reasoning effort" : "Use the model default (no explicit effort suffix)",
 		}];
 		if (direct) options.push({ id: OFF_EFFORT, label: "off", detail: "No reasoning" });
-		for (const effort of item.model.thinking?.efforts ?? []) {
+		// Like /models, offer adaptive effort only for confirmed primary reasoners.
+		if (!fallback && !item.model.thinking?.unverified) {
+			const { label, description } = getConfiguredThinkingLevelMetadata(AUTO_THINKING);
+			options.push({ id: AUTO_THINKING, label, detail: description });
+		}
+		for (const effort of getSupportedEfforts(item.model)) {
 			const { label, description } = getThinkingLevelMetadata(effort);
 			options.push({ id: effort, label, detail: description.replace(/\s*\([^)]*\btokens?\b[^)]*\)/i, "").trim() });
 		}

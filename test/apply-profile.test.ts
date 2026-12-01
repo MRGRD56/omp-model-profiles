@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { applyProfile, isProfileActive, snapshotRoleFallbackChains, type ConcreteThinkingLevel, type ModelRef } from "../src/apply-profile";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { applyProfile, isProfileActive, snapshotRoleFallbackChains, type ModelRef } from "../src/apply-profile";
 import type { ModelProfile } from "../src/profile-store";
 import { testSettings } from "./test-settings";
 
@@ -38,7 +39,7 @@ function resolvingModels(resolve: (role: string, spec: string) => ModelRef | und
 
 function session(overrides?: {
 	setModel?: (model: ModelRef) => Promise<boolean>;
-	setThinkingLevel?: (level: ConcreteThinkingLevel) => void;
+	setThinkingLevel?: (level: ConfiguredThinkingLevel) => void;
 }) {
 	const calls: ModelRef[] = [];
 	let thinkingLevel: string | undefined;
@@ -52,7 +53,7 @@ function session(overrides?: {
 				calls.push(model);
 				return true;
 			}),
-			setThinkingLevel: overrides?.setThinkingLevel ?? ((level: ConcreteThinkingLevel) => {
+			setThinkingLevel: overrides?.setThinkingLevel ?? (level => {
 				thinkingLevel = String(level);
 			}),
 		},
@@ -410,8 +411,8 @@ describe("applyProfile", () => {
 		["provider/model@upstream:off", "model", "off"],
 		["provider/model@upstream:high", "model", "high"],
 		["provider/model:max", "model:max", undefined],
-		["provider/model:literal@upstream:auto", "model:literal", undefined],
-	])("preserves exact selector %s and applies only its concrete effort", async (selector, id, effort) => {
+		["provider/model:literal@upstream:auto", "model:literal", "auto"],
+	])("preserves exact selector %s and applies its explicit effort", async (selector, id, effort) => {
 		const settings = testSettings();
 		const recorded = session();
 		const model = { provider: "provider", id };

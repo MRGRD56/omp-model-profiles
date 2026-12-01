@@ -652,11 +652,10 @@ describe("ProfilesDialog", () => {
 		expect(rendered).toContain("Current assignment: provider-a/model-1:high");
 		expect(rendered).not.toContain("Unavailable:");
 
-		// The selected model opens only the efforts baked into its metadata.
+		// The selected model offers auto alongside its declared efforts.
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("pick-effort");
 		let effort = dialog.debugState().pickEffort as Record<string, unknown>;
-		expect(effort.itemCount).toBe(7); // default + min/low/medium/high/xhigh/max
 		expect(effort.selectedItemLabel).toBe("high");
 		const effortRows = dialog.render(100);
 		expect(effortRows).toHaveLength(viewport.rows);
@@ -669,6 +668,7 @@ describe("ProfilesDialog", () => {
 		expect(rendered).toContain("low");
 		expect(rendered).toContain("medium");
 		expect(rendered).toContain("high");
+		expect(rendered).toContain("Auto-detect per prompt");
 
 		await dialog.processInput("\x1b[A");
 		await dialog.processInput("\x1b[A");
@@ -699,6 +699,61 @@ describe("ProfilesDialog", () => {
 		await dialog.processInput("\x1b[3~");
 		expect(dialog.debugState().mode).toBe("browse");
 		expect(store.profiles[0]?.models.default).toBeUndefined();
+	});
+
+	test("sets Task to auto, remembers the choice, and keeps it distinct from inheritance", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({ task: "provider-a/model-1" }, "Work");
+		const settings = testSettings();
+		const dialog = openDialog({
+			store,
+			settings,
+			models: fakeModels(),
+			pi: {
+				setModel: async () => { throw new Error("Task must not switch the current model"); },
+				setThinkingLevel: () => { throw new Error("Task must not change the current effort"); },
+			},
+			done: () => {},
+		});
+
+		await dialog.processInput("\t");
+		for (let i = 0; i < 40 && dialog.debugState().selectedRole !== "task"; i++) {
+			await dialog.processInput("\x1b[B");
+		}
+		expect(dialog.debugState().selectedRole).toBe("task");
+		await dialog.processInput("t");
+		await dialog.processInput("\x1b[B\x1b[B\n"); // default → off → auto
+		expect(store.profiles[0]?.models.task).toBe("provider-a/model-1:auto");
+
+		await dialog.processInput("\t\n");
+		expect(dialog.debugState().error).toBeNull();
+		expect(settings.getModelRole("task")).toBe("provider-a/model-1:auto");
+
+		await dialog.processInput("\tt");
+		expect(dialog.debugState().pickEffort).toMatchObject({ selectedItemLabel: "auto" });
+		await dialog.processInput("\x1b[A\x1b[A\n");
+		expect(store.profiles[0]?.models.task).toBe("provider-a/model-1");
+	});
+
+	test("does not offer auto for an unverified reasoning model", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({ default: "provider-a/model-1" }, "Work");
+		const model = fakeModel("provider-a", "model-1");
+		model.thinking = { ...model.thinking!, unverified: true };
+		const dialog = openDialog({
+			store,
+			settings: testSettings(),
+			models: { ...fakeModels(), list: () => [model], resolve: () => model },
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\tt");
+		const rendered = dialog.render(100).join("\n");
+		expect(rendered).toContain("Pick Reasoning Effort");
+		expect(rendered).not.toContain("Auto-detect per prompt");
 	});
 
 	test("model picker offers only models eligible for the selected role", async () => {
@@ -785,7 +840,9 @@ describe("ProfilesDialog", () => {
 		await dialog.processInput("\x1b[B");
 		await dialog.processInput("]");
 		await dialog.processInput("t");
-		expect(dialog.render(120).join("\n")).toContain("Inherit the primary model's reasoning effort");
+		const fallbackEfforts = dialog.render(120).join("\n");
+		expect(fallbackEfforts).toContain("Inherit the primary model's reasoning effort");
+		expect(fallbackEfforts).not.toContain("Auto-detect per prompt");
 		await dialog.processInput("\x1b");
 		await dialog.processInput("x");
 		expect(store.profiles[0]?.fallbackChains?.default).toEqual(["provider-a/model-2"]);
@@ -1043,14 +1100,14 @@ describe("ProfilesDialog", () => {
 		expect(dialog.debugState().mode).toBe("pick-effort");
 		let rendered = dialog.render(100);
 		expect(rendered.length).toBeLessThanOrEqual(24);
-		for (const effort of ["default", "min", "low", "medium", "high", "xhigh", "max"]) {
+		for (const effort of ["default", "auto", "min", "low", "medium", "high", "xhigh", "max"]) {
 			expect(rendered.join("\n")).toContain(effort);
 		}
 
 		terminal.rows = 10;
 		rendered = dialog.render(48);
 		expect(rendered.length).toBeLessThanOrEqual(10);
-		const visibleAtTen = ["default", "min", "low", "medium", "high", "xhigh", "max"].filter(effort =>
+		const visibleAtTen = ["default", "auto", "min", "low", "medium", "high", "xhigh", "max"].filter(effort =>
 			rendered.join("\n").includes(effort),
 		);
 		expect(visibleAtTen.length).toBeLessThanOrEqual(5);
@@ -1069,7 +1126,7 @@ describe("ProfilesDialog", () => {
 		rendered = dialog.render(48);
 		expect(rendered.length).toBeLessThanOrEqual(10);
 		expect(rendered.join("\n")).toContain("effort refused for test");
-		const visibleWithStatus = ["default", "min", "low", "medium", "high", "xhigh", "max"].filter(effort =>
+		const visibleWithStatus = ["default", "auto", "min", "low", "medium", "high", "xhigh", "max"].filter(effort =>
 			rendered.join("\n").includes(effort),
 		);
 		expect(visibleWithStatus.length).toBeLessThanOrEqual(4);
@@ -1078,7 +1135,7 @@ describe("ProfilesDialog", () => {
 		rendered = dialog.render(100);
 		expect(rendered.length).toBeLessThanOrEqual(24);
 		expect((dialog.debugState().pickEffort as Record<string, unknown>)?.selectedItemLabel).toBe("max");
-		for (const effort of ["default", "min", "low", "medium", "high", "xhigh", "max"]) {
+		for (const effort of ["default", "auto", "min", "low", "medium", "high", "xhigh", "max"]) {
 			expect(rendered.join("\n")).toContain(effort);
 		}
 		store.setModel = setModel;

@@ -1,13 +1,9 @@
 import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { lookup, type AnySetting } from "@oh-my-pi/pi-coding-agent/config/registry";
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { selectorThinkingLevel } from "./model-selector";
 import type { ModelProfile } from "./profile-store";
-
-/** A thinking selector excluding the `auto` sentinel (what `setThinkingLevel` accepts). */
-export type ConcreteThinkingLevel = ThinkingLevel;
 
 /** Minimal resolved-model shape needed to display and switch a model. */
 export interface ModelRef {
@@ -21,7 +17,7 @@ export interface ApplyModels<M extends ModelRef = ModelRef> {
 
 export interface ApplySession<M extends ModelRef = ModelRef> {
 	setModel(model: M): Promise<boolean>;
-	setThinkingLevel(level: ConcreteThinkingLevel): void;
+	setThinkingLevel(level: ConfiguredThinkingLevel): void;
 }
 
 export interface ApplyOutcome {
@@ -185,9 +181,7 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 				switchedDefault = true;
 				defaultModel = `${model.provider}/${model.id}`;
 				const level = selectorThinkingLevel(defaultSelector, model);
-				if (level !== undefined && level !== AUTO_THINKING) {
-					session.setThinkingLevel(level);
-				}
+				if (level !== undefined) session.setThinkingLevel(level);
 			} else {
 				warning = "Profile saved, but the session model could not be switched";
 			}
