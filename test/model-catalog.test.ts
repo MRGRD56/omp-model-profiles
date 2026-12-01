@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { applyProfile } from "../src/apply-profile";
 import { createRoleModelCatalog, type HostModel, type HostModelRegistry } from "../src/model-catalog";
 import { testSettings } from "./test-settings";
 
@@ -52,6 +53,24 @@ describe("role model catalog", () => {
 		// A media model must never resolve as the chat default, and vice versa.
 		expect(models.resolve("default", "openai/gpt-image-1")).toBeUndefined();
 		expect(models.resolve("image", "anthropic/claude")).toBeUndefined();
+	});
+
+	test("applies a selector alias that refers to a custom role in the incoming profile", async () => {
+		const settings = testSettings({ global: { retired: "anthropic/claude" } });
+		const models = createRoleModelCatalog(settings, registry(hostModels));
+		const switched: HostModel[] = [];
+		const outcome = await applyProfile({
+			id: "p",
+			name: "Alias",
+			models: { default: "@reviewer", reviewer: "anthropic/claude" },
+		}, settings, models, {
+			setModel: async model => { switched.push(model); return true; },
+			setThinkingLevel: () => {},
+		});
+		expect(outcome.ok).toBe(true);
+		expect(settings.getModelRole("retired")).toBeUndefined();
+		expect(settings.getModelRole("default")).toBe("@reviewer");
+		expect(switched).toEqual([chat]);
 	});
 
 	test("previews Auto with the profile's role assignments instead of the current profile", () => {

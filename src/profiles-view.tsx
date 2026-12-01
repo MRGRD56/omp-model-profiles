@@ -8,7 +8,7 @@ import type { TspPickerItem, TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { ExtensionTheme, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 
 export type DialogHost = Pick<ExtensionUiHost, "size" | "requestRender">;
-export type Mode = "browse" | "search-profiles" | "rename" | "create-profile" | "confirm-delete" | "pick-model" | "pick-effort";
+export type Mode = "browse" | "search-profiles" | "rename" | "create-profile" | "create-role" | "confirm-delete" | "confirm-delete-role" | "pick-model" | "pick-effort";
 export type Panel = "profiles" | "details";
 export interface StatusText { text: string; color: string }
 
@@ -141,7 +141,9 @@ function chromeRows(screen: DialogScreen): number {
 		case "pick-model": return base + 2;
 		case "pick-effort": return base + 1;
 		case "rename":
+		case "create-role":
 		case "create-profile": return base + 1;
+		case "confirm-delete-role":
 		case "confirm-delete": return base;
 	}
 }
@@ -208,7 +210,9 @@ defineRolePainter("col", FRAME_ROLE, (node, cx) => {
 			break;
 		}
 		case "create-profile":
+		case "create-role":
 		case "rename": append("name"); break;
+		case "confirm-delete-role":
 		case "confirm-delete": break;
 		case "pick-model":
 			append("modelQuery");
@@ -296,7 +300,10 @@ export function createProfilesView(options: {
 		const field = fields[kind];
 		return (
 			<input
-				term={() => ({ role: INPUT_ROLE, focused: kind === "search" ? screen().mode === "search-profiles" : kind === "modelQuery" ? screen().mode === "pick-model" : screen().mode === "rename" || screen().mode === "create-profile" })}
+				term={() => {
+					const mode = screen().mode;
+					return { role: INPUT_ROLE, focused: kind === "search" ? mode === "search-profiles" : kind === "modelQuery" ? mode === "pick-model" : mode === "rename" || mode === "create-profile" || mode === "create-role" };
+				}}
 				ref={node => { field.node = node; }}
 				text={() => field.text}
 				cursor={() => field.cursor}

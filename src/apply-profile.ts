@@ -1,9 +1,11 @@
-import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgCycleOrder, cfgModelRoleStorage, cfgModelTags, type ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { lookup, type AnySetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ModelRoleLookup } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { selectorThinkingLevel } from "./model-selector";
 import type { ModelProfile } from "./profile-store";
+import { isBuiltInRole, previewProfileRoleLookup, profileCustomRoles, snapshotCustomRoles } from "./roles";
 
 /** Minimal resolved-model shape needed to display and switch a model. */
 export interface ModelRef {
@@ -12,7 +14,7 @@ export interface ModelRef {
 }
 
 export interface ApplyModels<M extends ModelRef = ModelRef> {
-	resolve(role: string, spec: string): M | undefined;
+	resolve(role: string, spec: string, roleLookup?: ModelRoleLookup): M | undefined;
 }
 
 export interface ApplySession<M extends ModelRef = ModelRef> {
@@ -128,8 +130,78 @@ function prepareRoleFallbackChains(
 }
 
 /**
- * Apply a profile as the complete role-assignment set for the configured
- * storage layer and replace the global role fallback chains, then switch
+ * Custom roles can surface through metadata, cycle order, or an assignment in
+ * either scope. Unlike clearing a built-in, deletion must not reveal an inherited
+ * assignment. Only settings managed by OMP's write API may be changed here.
+ */
+function prepareCustomRoles(
+	settings: Settings,
+	profile: ModelProfile,
+	storage: ApplyOutcome["storage"],
+): () => void {
+	const desired = profileCustomRoles(profile);
+	const { global, project, configOverlay, overrides } = settings.mirrorState();
+	const kept = (role: string) => isBuiltInRole(role) || Object.hasOwn(desired, role);
+	const rawTags = isRecord(global.modelTags) ? global.modelTags : {};
+	const nextTags = Object.fromEntries([
+		...Object.entries(rawTags).filter(([role]) => isBuiltInRole(role)),
+		...Object.entries(desired),
+	]);
+
+	const current = snapshotCustomRoles(settings, {});
+	const hasCustomAssignments = Object.keys(profile.models).some(role => !isBuiltInRole(role));
+	for (const layer of [project, configOverlay, overrides]) {
+		const tags = layer.modelTags;
+		if (tags === null && Object.keys(desired).length > 0) {
+			throw new Error("Cannot apply custom roles: modelTags is disabled by a project, overlay or runtime setting");
+		}
+		if (!isRecord(tags)) continue;
+		for (const role of Object.keys(tags)) {
+			if (!isBuiltInRole(role) && (!Object.hasOwn(desired, role) || !Bun.deepEquals(desired[role], current[role]))) {
+				throw new Error(`Cannot change custom role "${role}": its model tag is set by a project, overlay or runtime setting`);
+			}
+		}
+	}
+	if (hasCustomAssignments && (configOverlay.modelRoles === null || overrides.modelRoles === null)) {
+		throw new Error("Cannot apply custom model assignments: modelRoles is disabled by an overlay or runtime setting");
+	}
+	if (isRecord(configOverlay.modelRoles)) {
+		for (const [role, selector] of Object.entries(configOverlay.modelRoles)) {
+			const expected = Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
+			if (!isBuiltInRole(role) && (selector ?? undefined) !== expected) {
+				throw new Error(`Cannot change custom role "${role}": its model assignment is set by a config overlay`);
+			}
+		}
+	}
+	const cycle = cfgCycleOrder.get(settings);
+	const blockedCycleRole = cycle.find(role => typeof role === "string" && !kept(role));
+	const cycleSource = settings.getProvenance(cfgCycleOrder);
+	if (blockedCycleRole !== undefined && cycleSource !== "global") {
+		throw new Error(`Cannot remove custom role "${blockedCycleRole}": the ${cycleSource} model cycle still includes it`);
+	}
+	const globalCycle = Array.isArray(global.cycleOrder) ? global.cycleOrder : [];
+	const nextCycle = globalCycle.filter(role => typeof role !== "string" || kept(role));
+
+	const globalModels = snapshotLayerModelRoles(settings, "global");
+	const projectModels = snapshotLayerModelRoles(settings, "project");
+	return () => {
+		if (!Bun.deepEquals(rawTags, nextTags)) settings.writeValue(cfgModelTags, nextTags, "global");
+		if (nextCycle.length !== globalCycle.length) cfgCycleOrder.set(settings, nextCycle);
+		for (const [role, selector] of Object.entries(projectModels)) {
+			if (isBuiltInRole(role)) continue;
+			if (!Object.hasOwn(profile.models, role) || (storage === "global" && profile.models[role] !== selector)) {
+				settings.clearProjectModelRole(role);
+			}
+		}
+		for (const role of Object.keys(globalModels)) {
+			if (!isBuiltInRole(role) && !Object.hasOwn(profile.models, role)) settings.setModelRole(role, undefined);
+		}
+	};
+}
+
+/**
+ * Apply the complete profile role set, replacing assignments in the configured
+ * storage layer and the global role fallback chains, then switch
  * the live session to the effective default model.
  *
  * Any unavailable concrete selector aborts before a single mutation, so a
@@ -143,16 +215,17 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 ): Promise<ApplyOutcome> {
 	const storage = cfgModelRoleStorage.get(settings);
 	const fallbackChains = profile.fallbackChains ?? NO_ROLE_FALLBACKS;
+	const roleLookup = previewProfileRoleLookup(settings, profile.models);
 
 	const unavailable = new Set<string>();
 	for (const [role, selector] of Object.entries(profile.models)) {
-		if (selector.length > 0 && !models.resolve(role, selector)) unavailable.add(role);
+		if (selector.length > 0 && !models.resolve(role, selector, roleLookup)) unavailable.add(role);
 	}
 	for (const [role, chain] of Object.entries(fallbackChains)) {
 		if (role.includes("/")) continue;
 		for (const selector of chain) {
 			const candidate = selector.trim();
-			if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector)) {
+			if (!candidate.endsWith("/*") && !candidate.startsWith("@") && !models.resolve(role, selector, roleLookup)) {
 				unavailable.add(role);
 			}
 		}
@@ -161,7 +234,9 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 		return { storage, ok: false, unavailableRoles: [...unavailable], switchedDefault: false };
 	}
 
+	const applyCustomRoles = prepareCustomRoles(settings, profile, storage);
 	const fallbackUpdate = prepareRoleFallbackChains(settings, fallbackChains);
+	applyCustomRoles();
 	if (fallbackUpdate) fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
 
 	settings.replaceModelRoles(profile.models);
@@ -194,19 +269,28 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 }
 
 /**
- * Whether `profile` matches its primary role layer and the global role fallback
- * chains. No active marker is persisted, so manual edits are reflected immediately.
+ * Whether `profile` matches its role definitions, primary role layer and global
+ * fallback chains. Manual changes cannot leave a stale active marker.
  */
 export function isProfileActive(
 	profile: ModelProfile,
 	target: Readonly<Record<string, string>>,
 	targetFallbackChains: Readonly<Record<string, readonly string[]>>,
+	targetCustomRoles: Readonly<Record<string, ModelTagDef>>,
+	effectiveModels: Readonly<Record<string, string | undefined>> = target,
 ): boolean {
 	const profileKeys = Object.keys(profile.models);
 	const targetKeys = Object.keys(target);
 	if (profileKeys.length !== targetKeys.length) return false;
 	for (const key of profileKeys) {
 		if (!Object.hasOwn(target, key) || profile.models[key] !== target[key]) return false;
+	}
+	const customRoles = profileCustomRoles(profile);
+	if (!Bun.deepEquals(customRoles, targetCustomRoles)) return false;
+	for (const role of Object.keys(customRoles)) {
+		const actual = Object.hasOwn(effectiveModels, role) ? effectiveModels[role] : undefined;
+		const expected = Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
+		if (actual !== expected) return false;
 	}
 	return fallbackChainsEqual(profile.fallbackChains ?? NO_ROLE_FALLBACKS, targetFallbackChains);
 }

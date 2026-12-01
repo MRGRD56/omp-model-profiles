@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import type { ModelBrowserItem } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import { signal, UiNode } from "@oh-my-pi/pi-tui";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
@@ -417,6 +418,178 @@ describe("ProfilesDialog", () => {
 		expect(store.profiles.map(p => p.name)).toEqual(["Profile 1", "Work"]);
 	});
 
+	test("creates a custom role, retains invalid input, and opens its model picker", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({}, "Work");
+		const settings = testSettings();
+		const dialog = openDialog({
+			store,
+			settings,
+			models: { ...fakeModels(), list: () => [fakeModel("provider-a", "model-2")] },
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\t");
+		expect(dialog.render(40).at(-2)).toContain("n new role");
+		await dialog.processInput("n");
+		expect(dialog.debugState().mode).toBe("create-role");
+		expect(dialog.render(60).join("\n")).toContain("New Custom Role");
+		await dialog.paste("bad/role");
+		await dialog.processInput("\n");
+		expect(dialog.debugState().mode).toBe("create-role");
+		const error = dialog.debugState().error as string;
+		expect(error).toBeTruthy();
+		const invalid = dialog.render(100);
+		expect(invalid.some(line => line.includes("bad/role") && !line.includes(error))).toBe(true);
+		expect(invalid.join("\n")).toContain(error);
+		expect(store.profiles[0]?.customRoles).toBeUndefined();
+
+		await dialog.processInput("\x7f".repeat("bad/role".length));
+		await dialog.paste("  copy-edit  ");
+		await dialog.processInput("\n");
+		expect(dialog.debugState()).toMatchObject({ mode: "pick-model", selectedRole: "copy-edit" });
+		const picker = dialog.render(100).join("\n");
+		expect(picker).toContain("Pick Model · copy-edit");
+		expect(picker).toContain("Current assignment: Auto");
+		await dialog.processInput("\x1b");
+		expect(dialog.debugState()).toMatchObject({ mode: "browse", panel: "details", selectedRole: "copy-edit" });
+		expect(dialog.render(100).find(line => line.includes("copy-edit"))).toContain("Auto");
+		expect(store.profiles[0]?.customRoles).toHaveProperty("copy-edit");
+		expect(store.profiles[0]?.models["copy-edit"]).toBeUndefined();
+
+		await dialog.processInput("n");
+		await dialog.paste("review");
+		await dialog.processInput("\n");
+		expect(dialog.debugState()).toMatchObject({ mode: "pick-model", selectedRole: "review" });
+		await dialog.processInput("\n");
+		expect(dialog.debugState()).toMatchObject({ mode: "browse", selectedRole: "review" });
+		expect(store.profiles[0]?.customRoles).toHaveProperty("review");
+		expect(store.profiles[0]?.models.review).toBe("provider-a/model-2");
+		expect(settings.getModelRole("review")).toBeUndefined();
+	});
+
+	test("switches between saved role sets and snapshots live definitions only for new profiles", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({}, "Empty");
+		const saved = await store.create({}, "Saved", { review: ["provider-a/model-2"] }, { review: { name: "Proofreader" } });
+		const settings = testSettings({
+			cycleOrder: ["cycle-only"],
+			global: { "live-only": "provider-a/model-2" },
+			modelTags: { "live-only": { name: "Live role", color: "accent", hidden: true } },
+		});
+		lookup("retry.fallbackChains")!.set(settings, { "live-only": ["provider-a/model-3"] });
+		const dialog = openDialog({
+			store,
+			settings,
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		expect(dialog.debugState()).toMatchObject({ selectedProfile: "Empty" });
+		expect(dialog.debugState().roles).not.toContain("live-only");
+		expect(dialog.debugState().roles).not.toContain("review");
+		await dialog.processInput("\x1b[B");
+		expect(dialog.debugState().roles).toContain("review");
+		expect(dialog.debugState().roles).not.toContain("live-only");
+		await dialog.processInput("\x1b[A");
+		expect(dialog.debugState().roles).not.toContain("review");
+		expect(dialog.debugState().roles).not.toContain("cycle-only");
+
+		await dialog.processInput("\x0e");
+		await dialog.processInput("\x7f".repeat("Empty".length));
+		await dialog.paste("Empty clone");
+		await dialog.processInput("\n");
+		expect(dialog.debugState()).toMatchObject({ selectedProfile: "Empty clone" });
+		expect(dialog.debugState().roles).not.toContain("live-only");
+
+		await dialog.processInput("\x1b[A");
+		await dialog.processInput("\x0e");
+		await dialog.processInput("\x7f".repeat("Saved".length));
+		await dialog.paste("Saved clone");
+		await dialog.processInput("\n");
+		expect(store.profiles.at(-1)?.customRoles).toEqual(saved.customRoles);
+		expect(store.profiles.at(-1)?.fallbackChains).toEqual(saved.fallbackChains);
+		expect(dialog.debugState().roles).toContain("review");
+		expect(dialog.debugState().roles).not.toContain("live-only");
+
+		await dialog.processInput("n");
+		await dialog.paste("Snapshot");
+		await dialog.processInput("\n");
+		expect(store.profiles.at(-1)).toMatchObject({
+			name: "Snapshot",
+			models: { "live-only": "provider-a/model-2" },
+			fallbackChains: { "live-only": ["provider-a/model-3"] },
+			customRoles: {
+				"live-only": { name: "Live role", color: "accent", hidden: true },
+				"cycle-only": { name: "cycle-only" },
+			},
+		});
+		expect(dialog.debugState().roles).not.toContain("review");
+	});
+
+	test("confirms removal of a custom primary row without changing fallback or profile shortcuts", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create(
+			{ default: "provider-a/model-1", review: "provider-a/model-2" },
+			"Work",
+			{ review: ["provider-a/model-3", "provider-a/model-4"] },
+			{ review: { name: "Proofreader" } },
+		);
+		const dialog = openDialog({
+			store,
+			settings: testSettings(),
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\t");
+		await dialog.processInput("x");
+		expect(dialog.debugState().mode).toBe("browse");
+		expect(store.profiles[0]?.models.default).toBe("provider-a/model-1");
+		const roles = dialog.debugState().roles as string[];
+		for (let index = 0; index < roles.indexOf("review"); index++) await dialog.processInput("\x1b[B");
+		expect(dialog.debugState().selectedRole).toBe("review");
+		await dialog.processInput("\n");
+		expect(dialog.render(100).join("\n")).toContain("Pick Model · Proofreader (review)");
+		await dialog.processInput("\x1b");
+		expect(dialog.render(60).at(-2)).toContain("x/Del/Backspace");
+
+		await dialog.processInput("\x1b[3~");
+		expect(dialog.debugState().mode).toBe("confirm-delete-role");
+		const confirm = dialog.render(100).join("\n");
+		expect(confirm).toContain("Delete Custom Role");
+		expect(confirm).toContain('Delete "Proofreader (review)" from this profile?');
+		await dialog.processInput("\x1b");
+		expect(dialog.debugState().mode).toBe("browse");
+		expect(store.profiles[0]).toMatchObject({
+			customRoles: { review: { name: "Proofreader" } },
+			models: { review: "provider-a/model-2" },
+			fallbackChains: { review: ["provider-a/model-3", "provider-a/model-4"] },
+		});
+
+		await dialog.processInput("\x1b[B");
+		await dialog.processInput("x");
+		expect(dialog.debugState().mode).toBe("browse");
+		expect(store.profiles[0]?.fallbackChains?.review).toEqual(["provider-a/model-4"]);
+		await dialog.processInput("\x1b[A");
+		await dialog.processInput("\x7f");
+		expect(dialog.debugState().mode).toBe("confirm-delete-role");
+		await dialog.processInput("\n");
+		expect(dialog.debugState().mode).toBe("browse");
+		expect(dialog.debugState().roles).not.toContain("review");
+		expect(store.profiles[0]?.customRoles?.review).toBeUndefined();
+		expect(store.profiles[0]?.models).toEqual({ default: "provider-a/model-1" });
+		expect(store.profiles[0]?.fallbackChains?.review).toBeUndefined();
+		await dialog.processInput("d");
+		expect(dialog.debugState().mode).toBe("confirm-delete");
+	});
+
 	test("pastes Unicode into name and search fields without invoking shortcuts", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
@@ -590,16 +763,46 @@ describe("ProfilesDialog", () => {
 		expect(dialog.debugState().mode).toBe("create-profile");
 	});
 
+	test("active badges distinguish Auto custom roles, definitions, and inherited selectors", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const customRoles = { writer: { name: "Writing" } };
+		await store.create({}, "No role", undefined, {});
+		await store.create({}, "Auto role", undefined, customRoles);
+		await store.create({}, "Other label", undefined, { writer: { name: "Drafting" } });
+		await store.create({ writer: "provider-a/model-2" }, "Assigned role", undefined, customRoles);
+		const settings = testSettings({ modelRoleStorage: "project", modelTags: customRoles });
+		const dialog = openDialog({
+			store,
+			settings,
+			models: fakeModels(),
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+		const activeRows = () => dialog.render(60).filter(line => line.includes("ACTIVE"));
+
+		expect(activeRows()).toHaveLength(1);
+		expect(activeRows()[0]).toContain("Auto role");
+		settings.setModelRole("writer", "provider-a/model-2");
+		expect(activeRows()).toHaveLength(0);
+		settings.setProjectModelRole("writer", "provider-a/model-2");
+		expect(activeRows()).toHaveLength(1);
+		expect(activeRows()[0]).toContain("Assigned role");
+	});
+
 	test("uses role tags as labels and selectors as descriptions", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
 		await store.create(
 			{ default: "provider-a/model-1:high", designer: "provider-a/model-2" },
 			"Roles",
+			undefined,
+			{ designer: { name: "Design reviewer" } },
 		);
 
 		const settings = testSettings({
 			cycleOrder: ["designer", "title"],
+			modelTags: { designer: { name: "Live designer" } },
 			global: {
 				default: "provider-a/model-1:high",
 				designer: "provider-a/model-2",
@@ -625,8 +828,40 @@ describe("ProfilesDialog", () => {
 		expect(rendered).not.toContain("Default");
 		expect(rendered).not.toContain("Fast");
 		expect(rendered).not.toContain("Thinking");
-		expect(rendered).toContain("designer");
-		expect(rendered).toContain("title");
+		expect(rendered).toContain("Design reviewer (designer)");
+		expect(rendered).not.toContain("Live designer");
+		expect(rendered).not.toContain("title");
+	});
+
+	test("resolves model and effort picks through the selected profile's custom role aliases", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		await store.create({ default: "@review", review: "provider-a/model-1" }, "Saved");
+		const models = fakeModels();
+		const dialog = openDialog({
+			store,
+			settings: testSettings({ global: { review: "provider-a/model-2" } }),
+			models: {
+				...models,
+				resolve(role, selector, roleLookup) {
+					const resolved = selector === "@review" ? roleLookup?.getModelRole("review") : selector;
+					return resolved ? models.resolve(role, resolved) : undefined;
+				},
+			},
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\t");
+		await dialog.processInput("\n");
+		expect(dialog.debugState().pickModel).toMatchObject({
+			currentSelector: "@review",
+			resolvedCurrentSelector: "provider-a/model-1",
+			selectedItemLabel: "provider-a/model-1",
+		});
+		await dialog.processInput("\x1b");
+		await dialog.processInput("t");
+		expect(dialog.debugState().mode).toBe("pick-effort");
 	});
 
 	test("model picker resolves thinking suffixes and keeps unavailable selectors out of the list", async () => {
@@ -888,7 +1123,7 @@ describe("ProfilesDialog", () => {
 	test("Ctrl+C closes from every nested screen", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
-		await store.create({ default: "provider-a/model-1:high" }, "Work");
+		await store.create({ default: "provider-a/model-1:high" }, "Work", undefined, { review: { name: "review" } });
 
 		const enterNestedModes: Array<{
 			mode: string;
@@ -899,6 +1134,8 @@ describe("ProfilesDialog", () => {
 			{ mode: "rename", enter: dialog => dialog.processInput("e") },
 			{ mode: "create-profile", enter: dialog => dialog.processInput("n") },
 			{ mode: "confirm-delete", enter: dialog => dialog.processInput("d") },
+			{ mode: "create-role", enter: dialog => dialog.processInput("\tn") },
+			{ mode: "confirm-delete-role", enter: dialog => dialog.processInput("\t\x1b[Fx") },
 			{
 				mode: "pick-model",
 				enter: async dialog => {
@@ -1024,6 +1261,16 @@ describe("ProfilesDialog", () => {
 		await dialog.processInput("\x1b");
 		await dialog.processInput("\t");
 		fits();
+		await dialog.processInput("n");
+		expect(dialog.debugState().mode).toBe("create-role");
+		fits();
+		await dialog.paste("review");
+		await dialog.processInput("\n");
+		await dialog.processInput("\x1b");
+		await dialog.processInput("x");
+		expect(dialog.debugState().mode).toBe("confirm-delete-role");
+		fits();
+		await dialog.processInput("\n");
 		await dialog.processInput("\n");
 		expect(dialog.debugState().mode).toBe("pick-model");
 		fits();

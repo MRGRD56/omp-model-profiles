@@ -1,4 +1,4 @@
-import type { ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgCycleOrder, cfgModelTags, type ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
 export interface TestSettingsOptions {
@@ -19,9 +19,9 @@ export interface TestSettingsOptions {
 export function testSettings(options: TestSettingsOptions = {}): Settings {
 	const settings = Settings.isolated({
 		modelRoleStorage: options.modelRoleStorage ?? "global",
-		cycleOrder: options.cycleOrder ?? [],
-		modelTags: options.modelTags ?? {},
 	});
+	if (options.cycleOrder) cfgCycleOrder.set(settings, options.cycleOrder);
+	if (options.modelTags) cfgModelTags.set(settings, options.modelTags);
 	for (const [role, model] of Object.entries(options.global ?? {})) settings.setModelRole(role, model);
 	for (const [role, model] of Object.entries(options.project ?? {})) settings.setProjectModelRole(role, model);
 	return settings;

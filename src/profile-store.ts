@@ -3,6 +3,8 @@ import * as path from "node:path";
 import { YAML } from "bun";
 import { getAgentDir, isEnoent, withFileLock } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
+import type { ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { isBuiltInRole, profileCustomRoles } from "./roles";
 
 /**
  * A named, persisted snapshot of role → model-selector assignments.
@@ -14,6 +16,7 @@ export interface ModelProfile {
 	name: string;
 	models: Record<string, string>;
 	fallbackChains?: Record<string, string[]>;
+	customRoles?: Record<string, ModelTagDef>;
 	lastUsedAt?: number;
 }
 
@@ -40,6 +43,7 @@ export class ProfileStoreError extends Error {
 const STORE_FILENAME = "model-profiles.yml";
 // Bun emits a trailing space on empty mapping/list headers (`profiles: `).
 const YAML_MAPPING_HEADER_TRAILING_SPACE = /: +$/gm;
+const CUSTOM_ROLE_ID = /^[a-zA-Z][\w-]*$/;
 
 function emptyFile(): ProfilesFile {
 	return { version: 1, profiles: [] };
@@ -110,6 +114,50 @@ function assertKnownKeys(object: Record<string, unknown>, allowed: readonly stri
 	}
 }
 
+function validateCustomRoles(value: unknown, where: string, filePath: string): Record<string, ModelTagDef> {
+	if (!isPlainObject(value)) throw schemaError(`${where}.customRoles must be a mapping`, filePath);
+
+	const customRoles: Record<string, ModelTagDef> = {};
+	for (const [role, definition] of Object.entries(value)) {
+		// Existing selector keys can become explicit when their assignments are cleared.
+		if (role.length === 0 || isBuiltInRole(role)) {
+			throw schemaError(`${where}.customRoles contains an invalid custom role "${role}"`, filePath);
+		}
+		const roleWhere = `${where}.customRoles["${role}"]`;
+		if (!isPlainObject(definition)) throw schemaError(`${roleWhere} must be a mapping`, filePath);
+		assertKnownKeys(definition, ["name", "color", "hidden"], roleWhere, filePath);
+		const { name, color, hidden } = definition;
+		if (!Object.hasOwn(definition, "name") || typeof name !== "string") {
+			throw schemaError(`${roleWhere}.name must be a string`, filePath);
+		}
+		const tag: ModelTagDef = { name };
+		if (Object.hasOwn(definition, "color")) {
+			if (typeof color !== "string") throw schemaError(`${roleWhere}.color must be a string`, filePath);
+			tag.color = color;
+		}
+		if (Object.hasOwn(definition, "hidden")) {
+			if (typeof hidden !== "boolean") throw schemaError(`${roleWhere}.hidden must be a boolean`, filePath);
+			tag.hidden = hidden;
+		}
+		defineOwn(customRoles, role, tag);
+	}
+	return customRoles;
+}
+
+function cloneCustomRoles(customRoles: Record<string, ModelTagDef>): Record<string, ModelTagDef> {
+	const clone: Record<string, ModelTagDef> = {};
+	for (const [role, definition] of Object.entries(customRoles)) {
+		defineOwn(clone, role, { ...definition });
+	}
+	return clone;
+}
+
+function preserveImplicitRole(profile: ModelProfile, role: string): void {
+	if (isBuiltInRole(role) || (profile.customRoles && Object.hasOwn(profile.customRoles, role))) return;
+	profile.customRoles ??= {};
+	defineOwn(profile.customRoles, role, { name: role });
+}
+
 function validateProfiles(data: unknown, filePath: string): ProfilesFile {
 	if (!isPlainObject(data)) throw schemaError("Top level must be a mapping", filePath);
 	assertKnownKeys(data, ["version", "profiles"], "the profiles file", filePath);
@@ -126,9 +174,9 @@ function validateProfiles(data: unknown, filePath: string): ProfilesFile {
 	for (const [index, item] of data.profiles.entries()) {
 		const where = `profiles[${index}]`;
 		if (!isPlainObject(item)) throw schemaError(`${where} must be a mapping`, filePath);
-		assertKnownKeys(item, ["id", "name", "models", "fallbackChains", "lastUsedAt"], where, filePath);
+		assertKnownKeys(item, ["id", "name", "models", "fallbackChains", "customRoles", "lastUsedAt"], where, filePath);
 
-		const { id, name, models, fallbackChains, lastUsedAt } = item;
+		const { id, name, models, fallbackChains, customRoles, lastUsedAt } = item;
 		const hasFallbackChains = Object.hasOwn(item, "fallbackChains");
 		if (typeof id !== "string" || id.length === 0) {
 			throw schemaError(`${where}.id must be a non-empty string`, filePath);
@@ -165,12 +213,18 @@ function validateProfiles(data: unknown, filePath: string): ProfilesFile {
 		const normalizedFallbackChains = hasFallbackChains
 			? validateFallbackChains(fallbackChains, where, filePath)
 			: undefined;
+		const normalizedCustomRoles = Object.hasOwn(item, "customRoles")
+			? validateCustomRoles(customRoles, where, filePath)
+			: undefined;
 
 		profiles.push({
 			id,
 			name: normalizedName,
 			models: modelMap,
 			...(normalizedFallbackChains === undefined ? {} : { fallbackChains: normalizedFallbackChains }),
+			...(normalizedCustomRoles && Object.keys(normalizedCustomRoles).length > 0
+				? { customRoles: normalizedCustomRoles }
+				: {}),
 			...(normalizedLastUsedAt === undefined ? {} : { lastUsedAt: normalizedLastUsedAt }),
 		});
 	}
@@ -240,6 +294,7 @@ export class ProfileStore {
 		snapshot: Record<string, string>,
 		name?: string,
 		fallbackChains?: Record<string, readonly string[]>,
+		customRoles?: Readonly<Record<string, ModelTagDef>>,
 	): Promise<ModelProfile> {
 		this.#assertLoaded();
 		const next = this.#clone();
@@ -249,6 +304,7 @@ export class ProfileStore {
 		if (next.profiles.some(candidate => candidate.name.toLowerCase() === finalName.toLowerCase())) {
 			throw schemaError(`A profile named "${finalName}" already exists`, this.filePath);
 		}
+		const tags = customRoles === undefined ? undefined : validateCustomRoles(customRoles, "new profile", this.filePath);
 		const profile: ModelProfile = {
 			id: crypto.randomUUID(),
 			name: finalName,
@@ -256,6 +312,7 @@ export class ProfileStore {
 			...(fallbackChains === undefined
 				? {}
 				: { fallbackChains: validateFallbackChains(fallbackChains, "new profile", this.filePath) }),
+			...(tags && Object.keys(tags).length > 0 ? { customRoles: tags } : {}),
 		};
 		next.profiles.push(profile);
 		await this.#persist(validateProfiles(next, this.filePath));
@@ -280,6 +337,45 @@ export class ProfileStore {
 		return profile;
 	}
 
+	async addRole(id: string, role: string): Promise<ModelProfile> {
+		this.#assertLoaded();
+		if (!CUSTOM_ROLE_ID.test(role) || Object.hasOwn(Object.prototype, role)) {
+			throw schemaError(`Invalid custom role ID "${role}"`, this.filePath);
+		}
+		if (isBuiltInRole(role)) throw schemaError(`"${role}" is a built-in role`, this.filePath);
+		const next = this.#clone();
+		const profile = next.profiles.find(candidate => candidate.id === id);
+		if (!profile) throw new ProfileStoreError("io", `Profile not found: ${id}`, this.filePath);
+		if (Object.hasOwn(profileCustomRoles(profile), role)) {
+			throw schemaError(`Custom role "${role}" already exists in this profile`, this.filePath);
+		}
+
+		profile.customRoles ??= {};
+		defineOwn(profile.customRoles, role, { name: role });
+		await this.#persist(validateProfiles(next, this.filePath));
+		return profile;
+	}
+
+	async removeRole(id: string, role: string): Promise<ModelProfile> {
+		this.#assertLoaded();
+		if (isBuiltInRole(role)) throw schemaError(`"${role}" is a built-in role`, this.filePath);
+		const next = this.#clone();
+		const profile = next.profiles.find(candidate => candidate.id === id);
+		if (!profile) throw new ProfileStoreError("io", `Profile not found: ${id}`, this.filePath);
+		if (!Object.hasOwn(profileCustomRoles(profile), role)) {
+			throw schemaError(`Custom role "${role}" does not exist in this profile`, this.filePath);
+		}
+
+		if (profile.customRoles) {
+			delete profile.customRoles[role];
+			if (Object.keys(profile.customRoles).length === 0) delete profile.customRoles;
+		}
+		delete profile.models[role];
+		if (profile.fallbackChains) delete profile.fallbackChains[role];
+		await this.#persist(validateProfiles(next, this.filePath));
+		return profile;
+	}
+
 	async setModel(id: string, role: string, selector: string | undefined): Promise<ModelProfile> {
 		this.#assertLoaded();
 		if (role.length === 0) throw schemaError("Role must not be empty", this.filePath);
@@ -288,6 +384,9 @@ export class ProfileStore {
 		if (!profile) throw new ProfileStoreError("io", `Profile not found: ${id}`, this.filePath);
 
 		if (selector === undefined) {
+			if (Object.hasOwn(profile.models, role) && !Object.hasOwn(profile.fallbackChains ?? {}, role)) {
+				preserveImplicitRole(profile, role);
+			}
 			delete profile.models[role];
 		} else {
 			if (selector.length === 0) throw schemaError("Selector must not be empty", this.filePath);
@@ -315,6 +414,9 @@ export class ProfileStore {
 		if (!profile) throw new ProfileStoreError("io", `Profile not found: ${id}`, this.filePath);
 		profile.fallbackChains ??= {};
 		if (chain.length === 0) {
+			if (Object.hasOwn(profile.fallbackChains, role) && !Object.hasOwn(profile.models, role)) {
+				preserveImplicitRole(profile, role);
+			}
 			delete profile.fallbackChains[role];
 		} else {
 			defineOwn(profile.fallbackChains, role, [...chain]);
@@ -365,6 +467,7 @@ export class ProfileStore {
 				...(profile.fallbackChains === undefined
 					? {}
 					: { fallbackChains: cloneFallbackChains(profile.fallbackChains) }),
+				...(profile.customRoles === undefined ? {} : { customRoles: cloneCustomRoles(profile.customRoles) }),
 				...(profile.lastUsedAt === undefined ? {} : { lastUsedAt: profile.lastUsedAt }),
 			})),
 		};

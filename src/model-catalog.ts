@@ -3,7 +3,9 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
+import type { ModelRoleLookup } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import type { ModelRef } from "./apply-profile";
+import { previewProfileRoleLookup } from "./roles";
 
 /** OMP catalog model, of any kind (chat, image, tts, stt, video, …). */
 export type HostModel = Model;
@@ -21,7 +23,7 @@ export interface RoleModelCatalog<M extends ModelRef = HostModel> {
 	/** Models OMP accepts for `role`, including keyless runner models. */
 	list(role: string): M[];
 	/** Resolve a selector against `role`'s own candidate pool. */
-	resolve(role: string, selector: string): M | undefined;
+	resolve(role: string, selector: string, roleLookup?: ModelRoleLookup): M | undefined;
 	/** Preview OMP's automatic model for roles omitted from the profile. */
 	previewAuto(roles: readonly string[], assignments: Readonly<Record<string, string>>): ReadonlyMap<string, M>;
 }
@@ -30,9 +32,9 @@ export function createRoleModelCatalog(settings: Settings, registry: HostModelRe
 	const source = createModelBrowserSource(settings);
 	return {
 		list: role => roleCandidatePool(role, settings, registry),
-		resolve: (role, selector) => source.resolveRoleValue(selector, roleCandidatePool(role, settings, registry)).model,
+		resolve: (role, selector, roleLookup) => source.resolveRoleValue(selector, roleCandidatePool(role, settings, registry), roleLookup).model,
 		previewAuto: (roles, assignments) => {
-			const roleLookup = settings.previewModelRoles(assignments);
+			const roleLookup = previewProfileRoleLookup(settings, assignments);
 			const available = registry.getAvailable("all");
 			const pools = new Map<(model: Model) => boolean, Model[]>();
 			const previews = new Map<string, Model>();

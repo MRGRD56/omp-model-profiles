@@ -61,6 +61,7 @@ describe("ProfileStore", () => {
 		expect(updated.models.default).toBe("anthropic/claude:low");
 
 		const cleared = await store.setModel(first.id, "custom-role", undefined);
+		expect(cleared.customRoles).toEqual({ "custom-role": { name: "custom-role" } });
 		expect("custom-role" in cleared.models).toBe(false);
 
 		await store.remove(second.id);
@@ -75,6 +76,7 @@ describe("ProfileStore", () => {
 		expect(reloaded.profiles).toHaveLength(1);
 		expect(reloaded.profiles[0]?.id).toBe(first.id);
 		expect(reloaded.profiles[0]?.models.default).toBe("anthropic/claude:low");
+		expect(reloaded.profiles[0]?.customRoles).toEqual({ "custom-role": { name: "custom-role" } });
 	});
 
 	test("round-trips legacy profiles, explicit empty maps, and ordered fallback selectors", async () => {
@@ -149,6 +151,12 @@ describe("ProfileStore", () => {
 		const reloaded = await new ProfileStore({ agentDir: dir }).load();
 		expect(Object.hasOwn(reloaded.profiles[0]?.fallbackChains ?? {}, "__proto__")).toBe(true);
 		expect(reloaded.profiles[0]?.fallbackChains?.["__proto__"]).toEqual(["provider/model:high"]);
+
+		await store.setFallbackChain(profile.id, "__proto__", []);
+		const cleared = await new ProfileStore({ agentDir: dir }).load();
+		expect(Object.hasOwn(cleared.profiles[0]?.fallbackChains ?? {}, "__proto__")).toBe(false);
+		expect(Object.hasOwn(cleared.profiles[0]?.customRoles ?? {}, "__proto__")).toBe(true);
+		expect(cleared.profiles[0]?.customRoles?.["__proto__"]).toEqual({ name: "__proto__" });
 	});
 
 	test("preserves a __proto__ role through load, mutation, and reload", async () => {
@@ -192,6 +200,122 @@ describe("ProfileStore", () => {
 		const cleared = await new ProfileStore({ agentDir: dir }).load();
 		expect(Object.hasOwn(cleared.profiles[0]?.models ?? {}, "__proto__")).toBe(false);
 		expect(cleared.profiles[0]?.models.default).toBe("provider/default");
+		expect(Object.hasOwn(cleared.profiles[0]?.customRoles ?? {}, "__proto__")).toBe(true);
+		expect(cleared.profiles[0]?.customRoles?.["__proto__"]).toEqual({ name: "__proto__" });
+		await clearedStore.removeRole("p1", "__proto__");
+		const removed = await new ProfileStore({ agentDir: dir }).load();
+		expect(Object.hasOwn(removed.profiles[0]?.customRoles ?? {}, "__proto__")).toBe(false);
+	});
+
+	test("adds an Auto custom role to a single profile and reloads it", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const work = await store.create({});
+		const personal = await store.create({});
+		const added = await store.addRole(work.id, "Review_2-fast");
+		expect(added.customRoles).toEqual({ "Review_2-fast": { name: "Review_2-fast" } });
+		expect(added.models).toEqual({});
+		expect(added.fallbackChains).toBeUndefined();
+
+		const reloaded = new ProfileStore({ agentDir: dir });
+		await reloaded.load();
+		expect(reloaded.profiles.find(profile => profile.id === work.id)).toEqual(added);
+		expect(reloaded.profiles.find(profile => profile.id === personal.id)).toEqual(personal);
+		expect((await reloaded.addRole(personal.id, "Review_2-fast")).customRoles).toEqual(added.customRoles);
+	});
+
+	test("role validation rejects reserved, invalid, duplicate and missing IDs without writes", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const profile = await store.create(
+			{ assigned: "provider/a" },
+			undefined,
+			{ fallback: ["provider/b"] },
+			{ explicit: { name: "Explicit" } },
+		);
+		const raw = await readFile(store.filePath, "utf8");
+		for (const role of ["", "8fast", "fast/slow", "two words", "default", "toString", "constructor", "__proto__", "assigned", "fallback", "explicit"]) {
+			await expectStoreError(store.addRole(profile.id, role), "schema");
+		}
+		for (const role of ["default", "toString", "missing"]) {
+			await expectStoreError(store.removeRole(profile.id, role), "schema");
+		}
+		expect(await readFile(store.filePath, "utf8")).toBe(raw);
+		expect(store.profiles[0]).toEqual(profile);
+	});
+
+	test("clearing legacy keys preserves only roles that already exist", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const profile = await store.create(
+			{ "legacy/model": "provider/a", paired: "provider/b" },
+			undefined,
+			{ paired: ["provider/c"], "fallback-only": ["provider/d"] },
+		);
+		const noRole = await store.setModel(profile.id, "missing", undefined);
+		expect(noRole.customRoles).toBeUndefined();
+		const stillImplicit = await store.setModel(profile.id, "paired", undefined);
+		expect(stillImplicit.customRoles).toBeUndefined();
+		await store.setFallbackChain(profile.id, "missing", []);
+		await store.setFallbackChain(profile.id, "paired", []);
+		await store.setFallbackChain(profile.id, "fallback-only", []);
+		await store.setModel(profile.id, "legacy/model", undefined);
+
+		const reloaded = await new ProfileStore({ agentDir: dir }).load();
+		expect(reloaded.profiles[0]?.models).toEqual({});
+		expect(reloaded.profiles[0]?.fallbackChains).toEqual({});
+		expect(reloaded.profiles[0]?.customRoles).toEqual({
+			paired: { name: "paired" },
+			"fallback-only": { name: "fallback-only" },
+			"legacy/model": { name: "legacy/model" },
+		});
+	});
+
+	test("copies metadata from create input and across snapshots and reloads", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const reviewer = { name: "Reviewer", color: "blue", hidden: false };
+		const expected = { ...reviewer };
+		const customRoles = { reviewer };
+		const created = await store.create({}, "Work", undefined, customRoles);
+		reviewer.name = "Changed input";
+		customRoles.reviewer = { name: "Replacement", color: "red", hidden: true };
+		created.customRoles!.reviewer!.hidden = true;
+		expect(store.profiles[0]?.customRoles).toEqual({ reviewer: expected });
+
+		const reloaded = new ProfileStore({ agentDir: dir });
+		const loaded = await reloaded.load();
+		expect(loaded.profiles[0]?.customRoles).toEqual({ reviewer: expected });
+		const renamed = await reloaded.rename(created.id, "Renamed");
+		loaded.profiles[0]!.customRoles!.reviewer!.name = "Changed old snapshot";
+		renamed.customRoles!.reviewer!.color = "green";
+		expect(reloaded.profiles[0]?.customRoles).toEqual({ reviewer: expected });
+	});
+
+	test("removes role metadata, selector and fallbacks as one mutation", async () => {
+		const store = new ProfileStore({ agentDir: dir });
+		await store.load();
+		const profile = await store.create(
+			{ default: "provider/default", review: "provider/a", legacy: "provider/c" },
+			"Work",
+			{ review: ["provider/b"], legacy: ["provider/d"] },
+			{ review: { name: "Reviewer" }, keep: { name: "Keep" } },
+		);
+		const raw = await readFile(store.filePath, "utf8");
+		const updatedRaw = `${raw}# External update\n`;
+		await writeFile(store.filePath, updatedRaw, "utf8");
+		await expectStoreError(store.removeRole(profile.id, "review"), "conflict");
+		expect(store.profiles[0]).toEqual(profile);
+		expect(await readFile(store.filePath, "utf8")).toBe(updatedRaw);
+
+		const current = new ProfileStore({ agentDir: dir });
+		await current.load();
+		await current.removeRole(profile.id, "review");
+		await current.removeRole(profile.id, "legacy");
+		const reloaded = await new ProfileStore({ agentDir: dir }).load();
+		expect(reloaded.profiles[0]?.customRoles).toEqual({ keep: { name: "Keep" } });
+		expect(reloaded.profiles[0]?.models).toEqual({ default: "provider/default" });
+		expect(reloaded.profiles[0]?.fallbackChains).toEqual({});
 	});
 
 	test("blank and duplicate names are rejected without persisting", async () => {
@@ -274,6 +398,28 @@ describe("ProfileStore", () => {
 			await writeFile(path.join(dir, "model-profiles.yml"), raw, "utf8");
 			await expectStoreError(new ProfileStore({ agentDir: dir }).load(), "schema");
 			expect(await readFile(path.join(dir, "model-profiles.yml"), "utf8")).toBe(raw);
+		}
+	});
+
+	test("rejects malformed custom role metadata without rewriting the file", async () => {
+		const invalidMetadata = [
+			"[]",
+			"null",
+			"{ review: Reviewer }",
+			"{ review: {} }",
+			"{ review: { name: 42 } }",
+			"{ review: { name: Reviewer, color: false } }",
+			"{ review: { name: Reviewer, hidden: 'yes' } }",
+			"{ review: { name: Reviewer, other: true } }",
+			"{ '': { name: Reviewer } }",
+			"{ default: { name: Built-in } }",
+		];
+		const store = new ProfileStore({ agentDir: dir });
+		for (const metadata of invalidMetadata) {
+			const raw = `version: 1\nprofiles:\n  - id: p1\n    name: Work\n    models: {}\n    customRoles: ${metadata}\n`;
+			await writeFile(store.filePath, raw, "utf8");
+			await expectStoreError(store.load(), "schema");
+			expect(await readFile(store.filePath, "utf8")).toBe(raw);
 		}
 	});
 

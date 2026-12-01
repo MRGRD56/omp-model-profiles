@@ -1,35 +1,55 @@
-import { getKnownRoleIds, getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { getKnownRoleIds, MODEL_ROLE_IDS } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { cfgModelTags, type ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ModelRoleLookup } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
+import type { ModelProfile } from "./profile-store";
 
-/**
- * Ordered role ids for a profile's detail list: runtime-known roles first
- * (built-ins, `cycleOrder`, configured roles, model tags), then profile-only
- * roles from either assignment map. Never mirrors a role enum.
- */
-export function orderedRoleIds(
-	settings: Settings,
-	profileModels: Record<string, string>,
-	profileFallbackChains?: Readonly<Record<string, readonly string[]>>,
-): string[] {
-	const ids = getKnownRoleIds(settings);
-	const seen = new Set(ids);
-	for (const role of [...Object.keys(profileModels), ...Object.keys(profileFallbackChains ?? {})]) {
-		if (!seen.has(role)) {
-			seen.add(role);
-			ids.push(role);
-		}
+export function isBuiltInRole(role: string): boolean {
+	return MODEL_ROLE_IDS.some(id => id === role);
+}
+
+/** Legacy profiles declare custom roles implicitly through models or fallbacks. */
+export function profileCustomRoles(profile: ModelProfile): Record<string, ModelTagDef> {
+	const entries = new Map<string, ModelTagDef>(Object.entries(profile.customRoles ?? {}));
+	for (const role of [...Object.keys(profile.models), ...Object.keys(profile.fallbackChains ?? {})]) {
+		if (!isBuiltInRole(role) && !entries.has(role)) entries.set(role, { name: role });
 	}
-	return ids;
+	return Object.fromEntries(entries);
 }
 
-/** Display name for a role, resolved through OMP (built-in or custom). */
-export function roleDisplayName(role: string, settings: Settings): string {
-	return getRoleInfo(role, settings).name;
+/** Built-in roles are always available; custom roles come only from the selected profile. */
+export function orderedRoleIds(settings: Settings, profile: ModelProfile): string[] {
+	return [...getKnownRoleIds(settings).filter(isBuiltInRole), ...Object.keys(profileCustomRoles(profile))];
 }
 
-/** Optional short tag for a role, resolved through OMP. */
-export function roleTag(role: string, settings: Settings): string | undefined {
-	return getRoleInfo(role, settings).tag;
+/** Snapshot OMP's custom roles, including roles with no primary assignment. */
+export function snapshotCustomRoles(
+	settings: Settings,
+	fallbackChains: Readonly<Record<string, readonly string[]>>,
+): Record<string, ModelTagDef> {
+	const tags = cfgModelTags.get(settings);
+	const roles = new Set([...getKnownRoleIds(settings), ...Object.keys(fallbackChains)]);
+	const entries: Array<[string, ModelTagDef]> = [];
+	for (const role of roles) {
+		if (isBuiltInRole(role)) continue;
+		const tag = Object.hasOwn(tags, role) ? tags[role] : undefined;
+		entries.push([role, {
+			name: typeof tag?.name === "string" && tag.name ? tag.name : role,
+			...(typeof tag?.color === "string" ? { color: tag.color } : {}),
+			...(typeof tag?.hidden === "boolean" ? { hidden: tag.hidden } : {}),
+		}]);
+	}
+	return Object.fromEntries(entries);
+}
+
+/** Built-ins inherit the host's storage rules; custom role aliases use only this profile. */
+export function previewProfileRoleLookup(settings: Settings, assignments: Readonly<Record<string, string>>): ModelRoleLookup {
+	const projected = settings.previewModelRoles(assignments);
+	return {
+		getModelRole: role => isBuiltInRole(role)
+			? projected.getModelRole(role)
+			: Object.hasOwn(assignments, role) ? assignments[role] : undefined,
+	};
 }
 
 /** Exact effective role selectors, including custom roles and thinking suffixes. */

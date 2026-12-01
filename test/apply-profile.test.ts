@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { getKnownRoleIds, getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { cfgCycleOrder, cfgModelTags } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { applyProfile, isProfileActive, snapshotRoleFallbackChains, type ModelRef } from "../src/apply-profile";
 import type { ModelProfile } from "../src/profile-store";
+import { snapshotCustomRoles } from "../src/roles";
 import { testSettings } from "./test-settings";
 
 function profile(models: Record<string, string>, fallbackChains?: Record<string, string[]>): ModelProfile {
@@ -141,7 +144,7 @@ describe("applyProfile", () => {
 		expect(recorded.calls).toEqual([{ provider: "provider", id: "new" }]);
 	});
 
-	test("project mode assigns the project layer and leaves global untouched", async () => {
+	test("project mode keeps global built-ins but removes omitted custom roles from both layers", async () => {
 		const settings = testSettings({
 			modelRoleStorage: "project",
 			global: { default: "provider/global-default", "stale-role": "provider/stale" },
@@ -162,10 +165,9 @@ describe("applyProfile", () => {
 		expect(projectRoles?.default).toBe("provider/new");
 		expect(projectRoles?.["future-role"]).toBe("provider/future");
 		expect(settings.getProjectModelRole("stale-role")).toBeUndefined();
-		// A cleared project role falls back to the untouched global layer.
-		expect(settings.getModelRole("stale-role")).toBe("provider/stale");
+		expect(settings.getModelRole("stale-role")).toBeUndefined();
 		expect(settings.getGlobalModelRole("default")).toBe("provider/global-default");
-		expect(settings.getGlobalModelRole("stale-role")).toBe("provider/stale");
+		expect(settings.getGlobalModelRole("stale-role")).toBeUndefined();
 	});
 
 	test("project-mode profiles manage global role chains and preserve native model rules", async () => {
@@ -330,6 +332,63 @@ describe("applyProfile", () => {
 		expect(settings.getModelRoles()).toEqual({ "brand-new-role": "provider/model" });
 	});
 
+	test("applying profiles replaces role membership from assignments, tags and the quick switch cycle", async () => {
+		const settings = testSettings({
+			global: { retired: "provider/old" },
+			cycleOrder: ["smol", "cycle-only", "default"],
+			modelTags: { task: { name: "Custom label for built-in" }, "tag-only": { name: "Not in profile" } },
+		});
+		const withRoles: ModelProfile = {
+			...profile({ picker: "provider/current" }, { backup: ["provider/backup"] }),
+			customRoles: { picker: { name: "Picker" }, spare: { name: "Spare", color: "accent" } },
+		};
+		const models = resolvingModels((_role, spec) => providerModel(spec));
+		const activeSession = session().api;
+
+		expect((await applyProfile(withRoles, settings, models, activeSession)).ok).toBe(true);
+		expect(getKnownRoleIds(settings)).toEqual(expect.arrayContaining(["picker", "spare", "backup"]));
+		for (const role of ["retired", "cycle-only", "tag-only"]) expect(getKnownRoleIds(settings)).not.toContain(role);
+		expect(getRoleInfo("spare", settings)).toMatchObject({ name: "Spare", color: "accent" });
+		expect(getRoleInfo("task", settings).name).toBe("Custom label for built-in");
+		expect(settings.getModelRole("spare")).toBeUndefined();
+		expect(cfgCycleOrder.get(settings)).toEqual(["smol", "default"]);
+
+		expect((await applyProfile(profile({}), settings, models, activeSession)).ok).toBe(true);
+		expect(snapshotCustomRoles(settings, snapshotRoleFallbackChains(settings))).toEqual({});
+		expect(getKnownRoleIds(settings)).not.toContain("spare");
+		expect(settings.getModelRole("picker")).toBeUndefined();
+		expect((await applyProfile(withRoles, settings, models, activeSession)).ok).toBe(true);
+		expect(getKnownRoleIds(settings)).toEqual(expect.arrayContaining(["picker", "spare", "backup"]));
+		expect(settings.getModelRole("picker")).toBe("provider/current");
+	});
+
+	test("a role saved as Auto does not inherit a custom assignment from the global layer", async () => {
+		const settings = testSettings({
+			modelRoleStorage: "project",
+			global: { spare: "provider/global" },
+			project: { spare: "provider/project" },
+		});
+		const auto = { ...profile({}), customRoles: { spare: { name: "Spare" } } };
+		expect((await applyProfile(auto, settings, resolvingModels(() => undefined), session().api)).ok).toBe(true);
+		expect(settings.getGlobalModelRole("spare")).toBeUndefined();
+		expect(settings.getProjectModelRole("spare")).toBeUndefined();
+		expect(settings.getModelRole("spare")).toBeUndefined();
+		expect(getKnownRoleIds(settings)).toContain("spare");
+	});
+
+	test("does not partially apply a profile when an external override keeps a role present", async () => {
+		const settings = testSettings({ global: { default: "provider/original" } });
+		cfgModelTags.override(settings, { external: { name: "External" } });
+		await expect(applyProfile(
+			profile({ default: "provider/new" }),
+			settings,
+			resolvingModels((_role, spec) => providerModel(spec)),
+			session().api,
+		)).rejects.toThrow('Cannot change custom role "external"');
+		expect(settings.getGlobalModelRole("default")).toBe("provider/original");
+		expect(getKnownRoleIds(settings)).toContain("external");
+	});
+
 	test("resolves non-chat role selectors against that role's own model pool", async () => {
 		const settings = testSettings();
 		const resolvedByRole: Array<{ role: string; spec: string }> = [];
@@ -462,24 +521,24 @@ describe("isProfileActive", () => {
 			isProfileActive(current, primary, {
 				task: ["provider/first", "provider/second"],
 				tiny: [],
-			}),
+			}, {}),
 		).toBe(true);
 		expect(
 			isProfileActive(current, primary, {
 				task: ["provider/second", "provider/first"],
 				tiny: [],
-			}),
+			}, {}),
 		).toBe(false);
 		expect(
 			isProfileActive(current, primary, {
 				tiny: [],
 				task: ["provider/first", "provider/second"],
-			}),
+			}, {}),
 		).toBe(false);
 		expect(
 			isProfileActive(current, primary, {
 				task: ["provider/first", "provider/second"],
-			}),
+			}, {}),
 		).toBe(false);
 	});
 
@@ -487,7 +546,16 @@ describe("isProfileActive", () => {
 		const primary = { default: "provider/model" };
 		const legacy = profile(primary);
 
-		expect(isProfileActive(legacy, primary, { task: ["provider/fallback"] })).toBe(false);
-		expect(isProfileActive(legacy, primary, {})).toBe(true);
+		expect(isProfileActive(legacy, primary, { task: ["provider/fallback"] }, {})).toBe(false);
+		expect(isProfileActive(legacy, primary, {}, {})).toBe(true);
+	});
+
+	test("compares unassigned custom roles and does not confuse Auto with an inherited model", () => {
+		const customRoles = { spare: { name: "Spare" } };
+		const withRole = { ...profile({}), customRoles };
+		expect(isProfileActive(withRole, {}, {}, {})).toBe(false);
+		expect(isProfileActive(profile({}), {}, {}, customRoles)).toBe(false);
+		expect(isProfileActive(withRole, {}, {}, customRoles)).toBe(true);
+		expect(isProfileActive(withRole, {}, {}, customRoles, { spare: "provider/inherited" })).toBe(false);
 	});
 });

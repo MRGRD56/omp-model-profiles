@@ -50,7 +50,7 @@ Version 0.5.0 requires OMP's new TUI. Update OMP to a compatible 19.2.x version 
 omp plugin install "github:MRGRD56/omp-model-profiles#v0.4.0" --force
 ```
 
-For a linked checkout, link a checkout of the required tag instead. Restart OMP after either route. Both extension versions read the same `model-profiles.yml` (schema v1); leave it in place.
+For a linked checkout, link a checkout of the required tag instead. Restart OMP after either route. Keep a backup of `model-profiles.yml` before rolling back: older versions cannot read the `customRoles` field.
 
 ## Usage
 
@@ -69,15 +69,15 @@ Opening the manager clears the screen before reading profiles. If loading takes 
 | `↑` / `↓` | Select a profile, role, or fallback |
 | `Enter` | Apply a profile, choose a primary model, or replace the selected fallback |
 | `Tab` or `←` / `→` | Switch between profiles and role details |
-| `n` | Create a profile from the current assignments and role fallback chains |
-| `Ctrl+N` | Duplicate the selected profile with the same models and chains |
+| `n` | Create a profile when focused on the profile list; add a custom role when focused on role details |
+| `Ctrl+N` | Duplicate the selected profile with the same roles, models, and chains |
 | `e` | Rename the selected profile |
 | `d` | Delete the selected profile |
 | `/` | Search profiles |
 | `f` | Append a fallback to the selected role |
 | `[` / `]` or `Shift+↑` / `Shift+↓` | Move the selected fallback earlier or later |
 | `t` | Edit reasoning effort for the selected primary model or fallback |
-| `x`, `Backspace`, or `Delete` | Remove the selected fallback |
+| `x`, `Backspace`, or `Delete` | Remove the selected fallback or confirm deletion of the selected custom role |
 | `Delete` | Set the role to Auto while choosing its primary model |
 | `Esc` | Go back or close the interface |
 | `Ctrl+C` | Close Model Profiles from any panel or nested screen |
@@ -92,7 +92,11 @@ The `ACTIVE` badge sits at the right edge of the profile list; long names are sh
 
 The role list shows `auto → provider/model` when OMP can resolve a role without an explicit profile assignment. The preview uses the selected profile's assignments and does not apply it. Fallbacks appear under the role in the model column, in retry order, as in `/models`. Selecting a fallback highlights its role name while keeping the cursor on the fallback row. A newly selected fallback inherits the primary's reasoning effort by default; use `t` to set an explicit effort or return to inheritance. Edits change only the saved profile until you apply it.
 
-New profiles capture the global role fallback chains. Applying a profile updates primary assignments in the configured global or project layer and replaces the global role chains in `retry.fallbackChains`. Roles omitted from the profile's fallback map lose their previous global chains. An empty or missing fallback map clears all global role chains, including when applying older profiles. Model- and provider-specific rules and project overrides are left untouched.
+Custom roles belong to the selected profile. In role details, press `n`, enter a role ID, then pick a model or press `Esc` to leave it on Auto. To delete a custom role, select its primary row and press `x` or `Delete`; confirmation removes its model and fallbacks from that profile. Built-in roles cannot be deleted.
+
+New profiles capture the current custom roles, including roles without an assigned model. Applying a profile replaces the custom roles shown in `/models`. An omitted custom role is removed from the global and current project assignments, global role tags, and the global Ctrl+P cycle. A role blocked by a project, runtime, or config overlay setting is reported before any changes are made. Older profiles retain custom roles named by their saved assignments or role fallback chains.
+
+New profiles capture the global role fallback chains. Applying a profile writes primary models to the configured global or project layer and replaces the global role chains in `retry.fallbackChains`. Roles omitted from the fallback map lose their previous global chains. An empty or missing fallback map clears all global role chains, including when applying older profiles. Model- and provider-specific rules and project fallback overrides are left untouched.
 
 Existing explicit empty chains for individual roles are preserved when captured. In OMP these can disable built-in fallbacks for that role; removing the last visible fallback clears the setting and restores OMP's default behavior.
 

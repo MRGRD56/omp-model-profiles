@@ -1,4 +1,5 @@
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgModelProviderOrder, cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { splitUpstreamRouting } from "@oh-my-pi/pi-coding-agent/config/model-selector";
@@ -32,7 +33,7 @@ import {
 	type RoleItem,
 	type StatusText,
 } from "./profiles-view";
-import { orderedRoleIds, roleDisplayName, roleTag, snapshotModelRoles } from "./roles";
+import { isBuiltInRole, orderedRoleIds, previewProfileRoleLookup, snapshotCustomRoles, snapshotModelRoles } from "./roles";
 
 const DEFAULT_EFFORT = "__default_effort__";
 const OFF_EFFORT = "__off_effort__";
@@ -40,6 +41,11 @@ const CREATE = "__create__";
 
 type PickerModel = ModelBrowserItem["model"];
 type DetailRow = RoleItem & { role: string; index?: number };
+
+function ownRoleValue<T>(values: Readonly<Record<string, T>> | undefined, role: string): T | undefined {
+	return values && Object.hasOwn(values, role) ? values[role] : undefined;
+}
+
 interface ModelPick {
 	profileId: string;
 	role: string;
@@ -95,6 +101,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 	#suggestion: string | undefined;
 	#nameError: string | undefined;
 	#deleteId: string | undefined;
+	#roleDeleteTarget: { profileId: string; role: string } | undefined;
 	#pick: ModelPick | undefined;
 	#effort: EffortPick | undefined;
 
@@ -219,8 +226,14 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 					break;
 				}
 				case "rename":
+				case "create-role":
 				case "create-profile": this.#endName(); break;
 				case "confirm-delete": this.#deleteId = undefined; this.#mode = "browse"; break;
+				case "confirm-delete-role":
+					this.#roleDeleteTarget = undefined;
+					this.#error = undefined;
+					this.#mode = "browse";
+					break;
 				case "pick-model":
 					if (this.#fields.modelQuery.text) {
 						this.#fields.modelQuery.reset();
@@ -250,9 +263,17 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 				if (event.id === "enter") { this.#saveName(); handled = true; }
 				else handled = this.#view.key("name", event);
 				break;
+			case "create-role":
+				if (event.id === "enter") { this.#saveRole(); handled = true; }
+				else handled = this.#view.key("name", event);
+				break;
 			case "confirm-delete":
 				handled = event.id === "enter";
 				if (handled) this.#delete();
+				break;
+			case "confirm-delete-role":
+				handled = event.id === "enter";
+				if (handled) this.#deleteRole();
 				break;
 			case "pick-model":
 				if (event.id === "delete" && !this.#fields.modelQuery.text && this.#pick?.fallbackIndex === undefined) {
@@ -272,6 +293,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 		switch (this.#mode) {
 			case "search-profiles": return this.#view.paste("search", event);
 			case "create-profile":
+			case "create-role":
 			case "rename": return this.#view.paste("name", event);
 			case "pick-model": return this.#view.paste("modelQuery", event);
 			default: return false;
@@ -290,9 +312,12 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 			case "/":
 				if (this.#panel === "profiles") { this.#mode = "search-profiles"; return true; }
 				break;
-			case "n": this.#beginName(); return true;
+			case "n":
+				if (this.#panel === "profiles") this.#beginName();
+				else if (this.#profile) this.#beginName(this.#profile, "create-role");
+				return true;
 			case "ctrl+n": if (this.#profile) this.#beginName(this.#profile); return true;
-			case "e": if (this.#profile) this.#beginName(this.#profile, true); return true;
+			case "e": if (this.#profile) this.#beginName(this.#profile, "rename"); return true;
 			case "d":
 				if (this.#profile) { this.#deleteId = this.#profile.id; this.#mode = "confirm-delete"; }
 				return true;
@@ -303,23 +328,32 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 		} else if (role) {
 			if (event.id === "f") { this.#openModels(role, null); return true; }
 			if (event.id === "t") { this.#editEffort(role); return true; }
+			if (event.id === "x" || event.id === "backspace" || event.id === "delete") {
+				const profile = this.#profile;
+				if (this.#fallback !== undefined) this.#editChain(role, this.#fallback, 0);
+				else if (profile && !isBuiltInRole(role)) {
+					this.#roleDeleteTarget = { profileId: profile.id, role };
+					this.#error = this.#notice = undefined;
+					this.#mode = "confirm-delete-role";
+				}
+				return true;
+			}
 			if (this.#fallback !== undefined) {
 				switch (event.id) {
 					case "[": case "shift+up": this.#editChain(role, this.#fallback, -1); return true;
 					case "]": case "shift+down": this.#editChain(role, this.#fallback, 1); return true;
-					case "x": case "backspace": case "delete": this.#editChain(role, this.#fallback, 0); return true;
 				}
 			}
 		}
 		return this.#view.key(this.#panel, event);
 	}
 
-	#beginName(profile?: ModelProfile, rename = false): void {
+	#beginName(profile?: ModelProfile, mode: "rename" | "create-profile" | "create-role" = "create-profile"): void {
 		this.#nameTarget = profile;
-		this.#suggestion = profile ? undefined : nextFreeName(this.#deps.store.profiles);
+		this.#suggestion = mode === "create-profile" && !profile ? nextFreeName(this.#deps.store.profiles) : undefined;
 		this.#nameError = undefined;
-		this.#fields.name.reset(profile?.name ?? "");
-		this.#mode = rename ? "rename" : "create-profile";
+		this.#fields.name.reset(mode === "create-role" ? "" : profile?.name ?? "");
+		this.#mode = mode;
 	}
 
 	#endName(): void {
@@ -338,12 +372,28 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 		this.#run("Saving…", async () => {
 			if (rename && target) return this.#deps.store.rename(target.id, name);
 			const { settings, store } = this.#deps;
-			return store.create(target?.models ?? snapshotModelRoles(settings), name, target ? target.fallbackChains : snapshotRoleFallbackChains(settings));
+			if (target) return store.create(target.models, name, target.fallbackChains, target.customRoles);
+			const fallback = snapshotRoleFallbackChains(settings);
+			return store.create(snapshotModelRoles(settings), name, fallback, snapshotCustomRoles(settings, fallback));
 		}, profile => {
 			if (!rename) { this.#profileOrder.push(profile.id); this.#role = this.#fallback = undefined; }
 			this.#endName();
 			this.#notice = rename ? `Renamed to ${profile.name}` : `Created ${profile.name}`;
 			this.#refreshProfiles(profile.id);
+		}, message => { this.#nameError = message; });
+	}
+
+	#saveRole(): void {
+		const target = this.#nameTarget;
+		if (!target) return;
+		const role = this.#fields.name.text.trim();
+		this.#nameError = undefined;
+		this.#run("Saving…", () => this.#deps.store.addRole(target.id, role), () => {
+			this.#endName();
+			this.#role = role;
+			this.#fallback = undefined;
+			this.#refreshProfiles(target.id);
+			this.#openModels(role);
 		}, message => { this.#nameError = message; });
 	}
 
@@ -374,13 +424,39 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 		});
 	}
 
+	#roleLabel(profile: ModelProfile | undefined, role: string, compact = false): string {
+		if (isBuiltInRole(role)) {
+			const { name, tag } = getRoleInfo(role, this.#deps.settings);
+			return compact ? tag ?? name : name;
+		}
+		const savedName = ownRoleValue(profile?.customRoles, role)?.name;
+		const label = savedName && oneLine(savedName);
+		const id = oneLine(role);
+		return label && label !== id ? `${label} (${id})` : id;
+	}
+
+	#deleteRole(): void {
+		const target = this.#roleDeleteTarget;
+		if (!target) return;
+		const { profileId, role } = target;
+		const label = this.#roleLabel(this.#profileById(profileId), role);
+		this.#run("Deleting…", () => this.#deps.store.removeRole(profileId, role), () => {
+			this.#roleDeleteTarget = undefined;
+			this.#mode = "browse";
+			this.#notice = `Deleted ${label}`;
+			this.#refreshProfiles(profileId);
+		});
+	}
+
 	#openModels(role: string, fallbackIndex?: number | null): void {
 		const profile = this.#profileById(this.#profile?.id);
 		if (!profile) return;
 		const items = buildBrowserItems(this.#deps.models.list(role));
 		sortModelItems(items);
-		const original = fallbackIndex === undefined ? profile.models[role] : fallbackIndex === null ? undefined : profile.fallbackChains?.[role]?.[fallbackIndex];
-		const model = original && !/[*?]/.test(original) ? this.#deps.models.resolve(role, original) : undefined;
+		const original = fallbackIndex === undefined ? ownRoleValue(profile.models, role) : fallbackIndex === null ? undefined : ownRoleValue(profile.fallbackChains, role)?.[fallbackIndex];
+		const model = original && !/[*?]/.test(original)
+			? this.#deps.models.resolve(role, original, previewProfileRoleLookup(this.#deps.settings, profile.models))
+			: undefined;
 		const resolved = model ? items.find(item => item.model.provider === model.provider && item.model.id === model.id)?.selector : undefined;
 		const mruOrder = this.#deps.settings.getStorage()?.getModelUsageOrder() ?? [];
 		const ranker = new ModelItemRanker(items, {
@@ -422,9 +498,9 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 	#editEffort(role: string): void {
 		const profile = this.#profileById(this.#profile?.id);
 		if (!profile) return;
-		const original = this.#fallback === undefined ? profile.models[role] : profile.fallbackChains?.[role]?.[this.#fallback];
+		const original = this.#fallback === undefined ? ownRoleValue(profile.models, role) : ownRoleValue(profile.fallbackChains, role)?.[this.#fallback];
 		if (!original || /[*?]/.test(original)) return;
-		const model = this.#deps.models.resolve(role, original);
+		const model = this.#deps.models.resolve(role, original, previewProfileRoleLookup(this.#deps.settings, profile.models));
 		if (!model?.reasoning || !this.#deps.models.list(role).some(candidate => candidate.provider === model.provider && candidate.id === model.id)) return;
 		const item = buildBrowserItems([model])[0];
 		if (!item) return;
@@ -484,14 +560,14 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 				this.#closePicker();
 				this.#role = role;
 				this.#fallback = undefined;
-				this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)}`;
+				this.#notice = `Updated ${this.#roleLabel(profile, role)}`;
 				this.#refreshProfiles(profile.id);
 			});
 			return;
 		}
 		const profile = this.#profileById(profileId);
 		if (!profile || selector === undefined) return;
-		const chain = [...(profile.fallbackChains?.[role] ?? [])];
+		const chain = [...(ownRoleValue(profile.fallbackChains, role) ?? [])];
 		if (fallbackIndex === null) {
 			const existing = chain.indexOf(selector);
 			if (existing >= 0) {
@@ -513,7 +589,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 	#editChain(role: string, index: number, delta: -1 | 0 | 1): void {
 		const profile = this.#profile;
 		if (!profile) return;
-		const chain = [...(profile.fallbackChains?.[role] ?? [])];
+		const chain = [...(ownRoleValue(profile.fallbackChains, role) ?? [])];
 		const target = index + delta;
 		if (index < 0 || index >= chain.length || target < 0 || target >= chain.length) return;
 		if (delta === 0) chain.splice(index, 1);
@@ -526,7 +602,7 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 			this.#closePicker();
 			this.#role = role;
 			this.#fallback = index;
-			this.#notice = `Updated ${roleDisplayName(role, this.#deps.settings)} fallbacks`;
+			this.#notice = `Updated ${this.#roleLabel(profile, role)} fallbacks`;
 			this.#refreshProfiles(profile.id);
 		});
 	}
@@ -581,7 +657,13 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 		else this.#sidebarIndex = Math.max(0, profiles.findIndex(profile => profile.id === preferred));
 		const primary = snapshotLayerModelRoles(settings, cfgModelRoleStorage.get(settings));
 		const fallback = snapshotRoleFallbackChains(settings);
-		this.#profileItems = profiles.map(profile => ({ id: profile.id, label: oneLine(profile.name), active: isProfileActive(profile, primary, fallback) }));
+		const activeCustomRoles = snapshotCustomRoles(settings, fallback);
+		const effective = settings.getModelRoles();
+		this.#profileItems = profiles.map(profile => ({
+			id: profile.id,
+			label: oneLine(profile.name),
+			active: isProfileActive(profile, primary, fallback, activeCustomRoles, effective),
+		}));
 		this.#profileItems.push({ id: CREATE, label: `[ ${this.#theme.symbols.symbol("cmd.plus") || "+"} New profile ]` });
 		this.#refreshDetails();
 	}
@@ -589,22 +671,24 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 	#refreshDetails(): void {
 		const profile = this.#profileById(this.#profile?.id);
 		const { settings, models } = this.#deps;
-		const roles = profile ? orderedRoleIds(settings, profile.models, profile.fallbackChains) : [];
+		if (!profile) this.#panel = "profiles";
+		const roles = profile ? orderedRoleIds(settings, profile) : [];
 		if (!this.#role || !roles.includes(this.#role)) { this.#role = roles[0]; this.#fallback = undefined; }
-		if (this.#fallback !== undefined && this.#fallback >= (profile?.fallbackChains?.[this.#role ?? ""]?.length ?? 0)) this.#fallback = undefined;
+		if (this.#fallback !== undefined && this.#fallback >= (ownRoleValue(profile?.fallbackChains, this.#role ?? "")?.length ?? 0)) this.#fallback = undefined;
 		this.#roles = roles;
 		const rows: DetailRow[] = [];
 		if (profile) {
 			const auto = models.previewAuto(roles, profile.models);
 			const ascii = this.#theme.symbols.preset === "ascii";
 			for (const role of roles) {
-				const selector = Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
+				const selector = ownRoleValue(profile.models, role);
 				const automatic = auto.get(role);
 				const parent = String(rows.length);
 				const detail = selector ? oneLine(selector) : automatic ? oneLine(`auto ${ascii ? "->" : "→"} ${automatic.provider}/${automatic.id}`) : "Auto";
-				rows.push({ id: parent, role, label: oneLine(roleTag(role, settings) ?? role), detail });
-				if (!profile.fallbackChains || !Object.hasOwn(profile.fallbackChains, role)) continue;
-				for (const [index, value] of profile.fallbackChains[role].entries()) {
+				rows.push({ id: parent, role, label: this.#roleLabel(profile, role, true), detail });
+				const chain = ownRoleValue(profile.fallbackChains, role);
+				if (!chain) continue;
+				for (const [index, value] of chain.entries()) {
 					rows.push({ id: String(rows.length), role, index, parent, label: "", detail: `${ascii ? "->" : "↳"} ${oneLine(value)}` });
 				}
 			}
@@ -618,12 +702,14 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 		const screen: DialogScreen = { mode: this.#mode, panel: this.#panel, title: "Model Profiles", footer: "", status };
 		switch (this.#mode) {
 			case "rename":
+			case "create-role":
 			case "create-profile": {
 				const rename = this.#mode === "rename";
-				screen.title = rename ? "Rename Profile" : "Create Profile";
-				screen.label = { text: rename ? `Rename "${this.#nameTarget?.name ?? ""}" to:` : this.#suggestion ? `Name (Enter for "${this.#suggestion}"):` : "Name:", color: "muted" };
+				const createRole = this.#mode === "create-role";
+				screen.title = rename ? "Rename Profile" : createRole ? "New Custom Role" : "Create Profile";
+				screen.label = { text: rename ? `Rename "${this.#nameTarget?.name ?? ""}" to:` : createRole ? "Role name:" : this.#suggestion ? `Name (Enter for "${this.#suggestion}"):` : "Name:", color: "muted" };
 				screen.status = this.#nameError ? { text: this.#nameError, color: "error" } : this.#busy ? status : undefined;
-				screen.footer = `Enter ${rename ? "save" : "create"} · Esc cancel · Ctrl+C close`;
+				screen.footer = `Enter ${rename || createRole ? "save" : "create"} · Esc cancel · Ctrl+C close`;
 				break;
 			}
 			case "confirm-delete":
@@ -631,30 +717,42 @@ export class ProfilesDialog<M extends PickerModel = PickerModel> {
 				screen.label = { text: `Delete "${this.#profileById(this.#deleteId)?.name ?? ""}"? Applied role settings are not reverted.`, color: "muted" };
 				screen.footer = "Enter delete · Esc cancel · Ctrl+C close";
 				break;
+			case "confirm-delete-role": {
+				const { profileId, role } = this.#roleDeleteTarget!;
+				screen.title = "Delete Custom Role";
+				screen.label = { text: `Delete "${this.#roleLabel(this.#profileById(profileId), role)}" from this profile?`, color: "muted" };
+				screen.footer = "Enter delete · Esc cancel · Ctrl+C close";
+				break;
+			}
 			case "pick-model": {
 				const pick = this.#pick!;
 				const action = pick.fallbackIndex === null ? "Add Fallback" : pick.fallbackIndex === undefined ? "Pick Model" : "Replace Fallback";
-				screen.title = `${action} · ${roleDisplayName(pick.role, this.#deps.settings)}`;
+				screen.title = `${action} · ${this.#roleLabel(this.#profileById(pick.profileId), pick.role)}`;
 				screen.label = this.#modelStatus(pick);
 				screen.footer = pick.fallbackIndex === undefined
 					? "↑/↓ models · Enter assign · type to search · Delete Auto · Esc back · Ctrl+C close"
 					: `↑/↓ models · Enter ${pick.fallbackIndex === null ? "add" : "replace"} fallback · type to search · Esc back · Ctrl+C close`;
 				break;
 			}
-			case "pick-effort":
-				screen.title = `Pick Reasoning Effort · ${roleDisplayName(this.#pick!.role, this.#deps.settings)}`;
+			case "pick-effort": {
+				const pick = this.#pick!;
+				screen.title = `Pick Reasoning Effort · ${this.#roleLabel(this.#profileById(pick.profileId), pick.role)}`;
 				screen.label = { text: `Model: ${this.#effort!.base}`, color: "muted" };
 				screen.footer = `↑/↓ effort · Enter save · Esc ${this.#effort!.returnMode === "pick-model" ? "models" : "details"} · Ctrl+C close`;
 				break;
+			}
 			case "search-profiles":
 			case "browse": {
 				const query = this.#fields.search.text.trim();
 				if (this.#profile) screen.title += ` · ${this.#profile.name}`;
 				if (query) screen.title += ` · "${query}"`;
-				screen.footer = this.#mode === "search-profiles" ? "Enter done · Esc clear · Ctrl+C close" : this.#panel === "details"
-					? "Enter pick/replace · f add fallback · t effort · x/Del/Backspace remove · [ ]/Shift+↑↓ reorder · Tab profiles · Esc close"
-					: this.#profile ? "Enter apply · n create · ^n clone · e rename · d delete · / search · Tab details · Esc/Ctrl+C close"
-						: "Enter create · / search · Esc close · Ctrl+C close";
+				if (this.#mode === "search-profiles") screen.footer = "Enter done · Esc clear · Ctrl+C close";
+				else if (this.#panel === "details") {
+					const remove = this.#role && (this.#fallback !== undefined || !isBuiltInRole(this.#role)) ? "x/Del/Backspace remove · " : "";
+					const reorder = this.#fallback !== undefined ? "[ ]/Shift+↑↓ reorder · " : "";
+					screen.footer = `n new role · ${remove}Enter pick · f add fallback · t effort · ${reorder}Tab profiles · Esc close`;
+				} else screen.footer = this.#profile ? "Enter apply · n create · ^n clone · e rename · d delete · / search · Tab details · Esc/Ctrl+C close"
+					: "Enter create · n create · / search · Esc close · Ctrl+C close";
 				break;
 			}
 		}

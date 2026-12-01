@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { orderedRoleIds, roleDisplayName, roleTag, snapshotModelRoles } from "../src/roles";
+import { orderedRoleIds, snapshotCustomRoles, snapshotModelRoles } from "../src/roles";
 import { testSettings } from "./test-settings";
 
 function makeSettings(): Settings {
@@ -15,17 +15,29 @@ function makeSettings(): Settings {
 }
 
 describe("roles", () => {
-	test("order contains runtime-known roles and profile-only roles without duplicates", () => {
-		const ids = orderedRoleIds(makeSettings(), { "future-role": "provider/model" });
+	test("order includes only built-ins and custom roles belonging to the profile", () => {
+		const ids = orderedRoleIds(makeSettings(), {
+			id: "p1",
+			name: "Work",
+			models: { "future-role": "provider/model" },
+			customRoles: { spare: { name: "Spare" } },
+		});
 
 		expect(ids).toContain("default");
 		expect(ids).toContain("slow");
-		expect(ids).toContain("team-reviewer");
+		expect(ids).not.toContain("team-reviewer");
+		expect(ids).toContain("spare");
 		expect(ids).toContain("future-role");
 		expect(new Set(ids).size).toBe(ids.length);
 
-		// Profile-only role is appended after every runtime-known role.
-		expect(ids[ids.length - 1]).toBe("future-role");
+		expect(ids.at(-1)).toBe("future-role");
+	});
+
+	test("snapshot includes metadata-only and fallback-only custom roles", () => {
+		expect(snapshotCustomRoles(makeSettings(), { backup: ["provider/model"], default: [] })).toEqual({
+			"team-reviewer": { name: "Team Reviewer", color: "accent" },
+			backup: { name: "backup" },
+		});
 	});
 
 	test("snapshot preserves custom roles and thinking suffixes verbatim", () => {
@@ -48,13 +60,5 @@ describe("roles", () => {
 		const snapshot = snapshotModelRoles(scope);
 		expect(Object.hasOwn(snapshot, "__proto__")).toBe(true);
 		expect(snapshot["__proto__"]).toBe("provider/proto:high");
-	});
-
-	test("display name resolves built-in, custom and unknown roles", () => {
-		const settings = makeSettings();
-		expect(roleDisplayName("default", settings)).toBe("Default");
-		expect(roleDisplayName("team-reviewer", settings)).toBe("Team Reviewer");
-		expect(roleDisplayName("future-role", settings)).toBe("future-role");
-		expect(roleTag("default", settings)).toBe("DEFAULT");
 	});
 });
