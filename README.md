@@ -17,7 +17,7 @@ An [Oh My Pi](https://github.com/can1357/oh-my-pi) extension for saving and swit
 
 ## Requirements
 
-- OMP 19.2.x (minimum 19.2.0), in terminal mode. Tern's native view is not verified.
+- OMP 19.2.x or 19.6.1 in terminal mode. Tern's native view is not verified.
 - For an older OMP with the legacy TUI, use extension [v0.4.0](https://github.com/MRGRD56/omp-model-profiles/tree/v0.4.0).
 
 ## Installation
@@ -44,7 +44,7 @@ omp plugin install github:MRGRD56/omp-model-profiles --force
 
 Restart OMP and verify `/profiles`. Stored profiles in `model-profiles.yml` are user data and are never removed or rewritten by an update.
 
-Version 0.5.0 requires OMP's new TUI. Update OMP to a compatible 19.2.x version before installing the new extension. To roll back, install the previous extension with a compatible older OMP:
+Use extension 0.5.1 or later with OMP 19.6.1. To roll back to the legacy TUI, install the previous extension with a compatible older OMP:
 
 ```sh
 omp plugin install "github:MRGRD56/omp-model-profiles#v0.4.0" --force
@@ -61,6 +61,8 @@ Open the interface with:
 ```
 
 The default shortcut is `Ctrl+Alt+P`.
+
+If a native OMP session preset is active, you can still browse and edit profiles. Before applying one, leave the preset with `/modelpreset clear`. Otherwise OMP 19.6.1 would keep some role changes in the session instead of saving the complete profile. Clearing the preset also resets the default preset for new sessions.
 
 Opening the manager clears the screen before reading profiles. If loading takes longer than 600 ms, a loading indicator appears until the manager is ready. Press `Esc` or `Ctrl+C` to cancel while loading.
 
@@ -131,4 +133,4 @@ bun test
 
 `src/extension.js` is a committed build artifact and must be regenerated after any source change; do not edit it by hand. Local development uses `omp plugin link .`, which resolves the manifest entrypoint `./src/extension.js`. Rebuild and start a fresh OMP session after edits.
 
-Before release, smoke-test the compiled entrypoint in a fresh OMP 19.2.x terminal with both `omp plugin link .` and a clean GitHub installation. Exercise the command and shortcut, wide and compact layouts, model selection and fallback editing, and Apply in both storage modes.
+Before release, smoke-test the compiled entrypoint in fresh OMP 19.2.0 and 19.6.1 terminals with both `omp plugin link .` and a clean GitHub installation. Exercise the command and shortcut, wide and compact layouts, model selection and fallback editing, and Apply in both storage modes.

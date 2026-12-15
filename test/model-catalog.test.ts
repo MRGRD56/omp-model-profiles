@@ -87,14 +87,44 @@ describe("role model catalog", () => {
 		expect(settings.getModelRole("smol")).toBe("openai/gpt-global");
 	});
 
+	test("global Auto previews the project role that remains after applying the profile", async () => {
+		const projectModel = model("openai", "gpt-project");
+		const settings = testSettings({
+			global: { smol: "retired/smol" },
+			project: { smol: "openai/gpt-project" },
+		});
+		settings.overrideModelRoles({ smol: "anthropic/claude", speech: "openai/tts-1" });
+		const models = createRoleModelCatalog(settings, registry([chat, projectModel, speech]));
+		const profile = { id: "p", name: "Inherited", models: { default: "anthropic/claude" } };
+
+		// Without the project assignment, Auto would inherit the profile's default (Claude).
+		expect(models.previewAuto(["smol"], profile.models).get("smol")).toBe(projectModel);
+		expect(settings.getModelRole("smol")).toBe("anthropic/claude");
+		expect(settings.getGlobalModelRole("smol")).toBe("retired/smol");
+		expect(settings.getProjectModelRole("smol")).toBe("openai/gpt-project");
+		expect(settings.getModelRole("speech")).toBe("openai/tts-1");
+
+		const outcome = await applyProfile(profile, settings, models, {
+			setModel: async () => true,
+			setThinkingLevel: () => {},
+		});
+		expect(outcome.ok).toBe(true);
+		expect(settings.getGlobalModelRole("smol")).toBeUndefined();
+		expect(settings.getProjectModelRole("smol")).toBe("openai/gpt-project");
+		expect(settings.getModelRole("smol")).toBe("openai/gpt-project");
+		expect(settings.getModelRoleProvenance("smol")).toBe("project");
+		expect(settings.getModelRole("speech")).toBeUndefined();
+	});
+
 	test("Auto for a cleared project assignment sees the persisted global role", () => {
+		const globalImage = model("openai", "global-image", "image");
 		const settings = testSettings({
 			modelRoleStorage: "project",
-			global: { image: "openai/gpt-image-1" },
+			global: { image: "openai/global-image" },
 			project: { image: "retired/image" },
 		});
-		const models = createRoleModelCatalog(settings, registry(hostModels));
-		expect(models.previewAuto(["image"], {}).get("image")).toBe(image);
+		const models = createRoleModelCatalog(settings, registry([...hostModels, globalImage]));
+		expect(models.previewAuto(["image"], {}).get("image")).toBe(globalImage);
 		expect(settings.getModelRole("image")).toBe("retired/image");
 	});
 });

@@ -1,5 +1,5 @@
 import { getKnownRoleIds, MODEL_ROLE_IDS } from "@oh-my-pi/pi-coding-agent/config/model-roles";
-import { cfgModelTags, type ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgModelRoleStorage, cfgModelTags, type ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import type { ModelProfile } from "./profile-store";
@@ -42,13 +42,32 @@ export function snapshotCustomRoles(
 	return Object.fromEntries(entries);
 }
 
-/** Built-ins inherit the host's storage rules; custom role aliases use only this profile. */
-export function previewProfileRoleLookup(settings: Settings, assignments: Readonly<Record<string, string>>): ModelRoleLookup {
-	const projected = settings.previewModelRoles(assignments);
+/** Project a profile without changing live settings, even briefly during browsing. */
+export function previewProfileRoleLookup(
+	settings: Settings,
+	assignments: Readonly<Record<string, string>>,
+	{ configOverlay, overrides } = settings.mirrorState(),
+): ModelRoleLookup {
+	const project = cfgModelRoleStorage.get(settings) === "project";
+	const overlay = configOverlay.modelRoles;
+	const runtime = overrides.modelRoles;
 	return {
-		getModelRole: role => isBuiltInRole(role)
-			? projected.getModelRole(role)
-			: Object.hasOwn(assignments, role) ? assignments[role] : undefined,
+		getModelRole(role) {
+			const selected = Object.hasOwn(assignments, role) ? assignments[role] : undefined;
+			if (!isBuiltInRole(role)) return selected;
+
+			// Native setters update existing runtime slots, but clearing one reveals --config.
+			if (selected !== undefined && runtime && Object.hasOwn(runtime, role)) return selected;
+			if (runtime === null || overlay === null) return undefined;
+			if (overlay && Object.hasOwn(overlay, role)) {
+				const value = (overlay as Record<string, unknown>)[role];
+				if (Array.isArray(value) && value.every(item => typeof item === "string")) return value.join(",");
+				return typeof value === "string" ? value : undefined;
+			}
+			return project
+				? selected ?? settings.getGlobalModelRole(role)
+				: settings.getProjectModelRole(role) ?? selected;
+		},
 	};
 }
 

@@ -1,6 +1,7 @@
-import { cfgCycleOrder, cfgModelRoleStorage, cfgModelTags, type ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgCycleOrder, cfgModelTags, type ModelTagDef } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { lookup, type AnySetting } from "@oh-my-pi/pi-coding-agent/config/registry";
-import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { Settings, SettingsMirrorState } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { selectorThinkingLevel } from "./model-selector";
@@ -130,17 +131,16 @@ function prepareRoleFallbackChains(
 }
 
 /**
- * Custom roles can surface through metadata, cycle order, or an assignment in
- * either scope. Unlike clearing a built-in, deletion must not reveal an inherited
- * assignment. Only settings managed by OMP's write API may be changed here.
+ * Replace the selected layer and synchronize runtime flags through OMP's role setters.
+ * Omitted custom roles must also disappear from the other layer, unlike built-ins.
  */
-function prepareCustomRoles(
+function prepareRoles(
 	settings: Settings,
 	profile: ModelProfile,
 	storage: ApplyOutcome["storage"],
+	{ global, project, configOverlay, overrides }: SettingsMirrorState,
 ): () => void {
 	const desired = profileCustomRoles(profile);
-	const { global, project, configOverlay, overrides } = settings.mirrorState();
 	const kept = (role: string) => isBuiltInRole(role) || Object.hasOwn(desired, role);
 	const rawTags = isRecord(global.modelTags) ? global.modelTags : {};
 	const nextTags = Object.fromEntries([
@@ -182,19 +182,33 @@ function prepareCustomRoles(
 	const globalCycle = Array.isArray(global.cycleOrder) ? global.cycleOrder : [];
 	const nextCycle = globalCycle.filter(role => typeof role !== "string" || kept(role));
 
-	const globalModels = snapshotLayerModelRoles(settings, "global");
-	const projectModels = snapshotLayerModelRoles(settings, "project");
+	const globalModels = isRecord(global.modelRoles) ? global.modelRoles : {};
+	const projectModels = isRecord(project.modelRoles) ? project.modelRoles : {};
+	const runtime = isRecord(overrides.modelRoles) ? overrides.modelRoles : {};
+	const roles = new Set([
+		...Object.keys(globalModels),
+		...Object.keys(projectModels),
+		...Object.keys(runtime),
+		...Object.keys(profile.models),
+	]);
 	return () => {
 		if (!Bun.deepEquals(rawTags, nextTags)) settings.writeValue(cfgModelTags, nextTags, "global");
 		if (nextCycle.length !== globalCycle.length) cfgCycleOrder.set(settings, nextCycle);
-		for (const [role, selector] of Object.entries(projectModels)) {
-			if (isBuiltInRole(role)) continue;
-			if (!Object.hasOwn(profile.models, role) || (storage === "global" && profile.models[role] !== selector)) {
-				settings.clearProjectModelRole(role);
+		for (const role of roles) {
+			const value = Object.hasOwn(profile.models, role) ? profile.models[role] : undefined;
+			const custom = !isBuiltInRole(role);
+			const overridden = Object.hasOwn(runtime, role);
+			const hasGlobal = Object.hasOwn(globalModels, role);
+			const hasProject = Object.hasOwn(projectModels, role) && projectModels[role] != null;
+			if (storage === "global") {
+				if (custom && hasProject && projectModels[role] !== value) settings.clearProjectModelRole(role);
+				if (value !== undefined || hasGlobal || overridden) settings.setModelRole(role, value);
+			} else if (value !== undefined) {
+				settings.setProjectModelRole(role, value);
+			} else {
+				if (hasProject || overridden) settings.clearProjectModelRole(role);
+				if (custom && hasGlobal) settings.setModelRole(role, undefined);
 			}
-		}
-		for (const role of Object.keys(globalModels)) {
-			if (!isBuiltInRole(role) && !Object.hasOwn(profile.models, role)) settings.setModelRole(role, undefined);
 		}
 	};
 }
@@ -213,9 +227,13 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 	models: ApplyModels<M>,
 	session: ApplySession<M>,
 ): Promise<ApplyOutcome> {
-	const storage = cfgModelRoleStorage.get(settings);
+	const storage = createModelBrowserSource(settings).modelRoleStorage;
+	if (storage !== "global" && storage !== "project") {
+		throw new Error("Run /modelpreset clear before applying a profile. OMP is storing role edits in this session only.");
+	}
+	const layers = settings.mirrorState();
 	const fallbackChains = profile.fallbackChains ?? NO_ROLE_FALLBACKS;
-	const roleLookup = previewProfileRoleLookup(settings, profile.models);
+	const roleLookup = previewProfileRoleLookup(settings, profile.models, layers);
 
 	const unavailable = new Set<string>();
 	for (const [role, selector] of Object.entries(profile.models)) {
@@ -234,12 +252,10 @@ export async function applyProfile<M extends ModelRef = ModelRef>(
 		return { storage, ok: false, unavailableRoles: [...unavailable], switchedDefault: false };
 	}
 
-	const applyCustomRoles = prepareCustomRoles(settings, profile, storage);
+	const applyRoles = prepareRoles(settings, profile, storage, layers);
 	const fallbackUpdate = prepareRoleFallbackChains(settings, fallbackChains);
-	applyCustomRoles();
+	applyRoles();
 	if (fallbackUpdate) fallbackUpdate.setting.set(settings, fallbackUpdate.merged);
-
-	settings.replaceModelRoles(profile.models);
 
 	await settings.flush();
 
