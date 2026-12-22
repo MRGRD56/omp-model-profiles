@@ -16,7 +16,7 @@ jobs:
           mkdir -p "$d/bin" "$d/home" "$d/project"
           curl -fsSL https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.3.14.tgz | tar xz --strip-components=2 -C "$d/bin" package/bin/bun
           "$d/bin/bun" --version
-          for pair in base:7c76dfc53fd52e0a368c707e7246bd8141726227 candidate:15353dc9ea801a8522343d896f05617941c650f1; do
+          for pair in base:7c76dfc53fd52e0a368c707e7246bd8141726227 candidate:50c83d45c039fddb870420b768a366e6ce23be67; do
             name="${pair%:*}"; commit="${pair#*:}"
             mkdir "$d/$name"
             curl -fsSL "https://codeload.github.com/MRGRD56/omp-model-profiles/tar.gz/$commit" | tar xz --strip-components=1 -C "$d/$name"
@@ -37,8 +37,10 @@ jobs:
           d="$RUNNER_TEMP/omp-compat"
           for name in base candidate; do
             cd "$d/$name"
+            cp src/extension.js "$d/$name-entrypoint.js"
             sudo unshare --net -- runuser -u "$(id -un)" -- env -i HOME="$d/home" PATH="$d/bin:/usr/bin:/bin" "$d/bin/bun" run typecheck
             sudo unshare --net -- runuser -u "$(id -un)" -- env -i HOME="$d/home" PATH="$d/bin:/usr/bin:/bin" "$d/bin/bun" test
+            cmp src/extension.js "$d/$name-entrypoint.js"
             mv node_modules "$d/$name-deps"
           done
       - name: Real OMP save and restart on 19.8.7, 19.8.8 and 19.8.9
