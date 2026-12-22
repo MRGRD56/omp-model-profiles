@@ -1863,19 +1863,22 @@ class ProfilesDialog {
       label: fallback ? "inherit" : "default",
       detail: fallback ? "Inherit the primary model's reasoning effort" : "Use the model default (no explicit effort suffix)"
     }];
-    if (direct)
+    const thinking = item.model.thinking;
+    const canTurnThinkingOff = !thinking?.requiresEffort || thinking.suppressWhenOff === true;
+    if (direct && canTurnThinkingOff)
       options.push({ id: OFF_EFFORT, label: "off", detail: "No reasoning" });
     if (!fallback && !item.model.thinking?.unverified) {
       const { label, description } = getConfiguredThinkingLevelMetadata(AUTO_THINKING);
       options.push({ id: AUTO_THINKING, label, detail: description });
     }
-    for (const effort of getSupportedEfforts2(item.model)) {
+    const efforts = getSupportedEfforts2(item.model);
+    for (const effort of efforts) {
       const { label, description } = getThinkingLevelMetadata(effort);
       options.push({ id: effort, label, detail: description.replace(/\s*\([^)]*\btokens?\b[^)]*\)/i, "").trim() });
     }
     const original = pick.resolved === item.selector ? pick.original : undefined;
     const explicit = original ? selectorThinkingLevel(original, item.model) : undefined;
-    const desired = explicit === "off" ? OFF_EFFORT : explicit;
+    const desired = explicit === "off" ? canTurnThinkingOff ? OFF_EFFORT : efforts[0] : explicit;
     let selected = direct ? DEFAULT_EFFORT : item.model.thinking?.defaultLevel ?? DEFAULT_EFFORT;
     if (desired && options.some((option) => option.id === desired))
       selected = desired;

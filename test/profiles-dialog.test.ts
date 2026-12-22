@@ -991,6 +991,36 @@ describe("ProfilesDialog", () => {
 		expect(rendered).not.toContain("Auto-detect per prompt");
 	});
 
+	test.each([
+		{ requiresEffort: true, suppressWhenOff: false, expected: "min", offersOff: false },
+		{ requiresEffort: true, suppressWhenOff: true, expected: "off", offersOff: true },
+		{ requiresEffort: false, suppressWhenOff: false, expected: "off", offersOff: true },
+	])("effort editor follows whether the model can disable reasoning: %j", async ({
+		requiresEffort, suppressWhenOff, expected, offersOff,
+	}) => {
+		const store = new ProfileStore({ agentDir: dir });
+		await Bun.write(`${dir}/model-profiles.yml`, [
+			"version: 1", "profiles:", "  - id: fixture", "    name: Work",
+			"    models:", "      default: provider-a/model-1:off", "",
+		].join("\n"));
+		await store.load();
+		const model = fakeModel("provider-a", "model-1");
+		model.thinking = { ...model.thinking!, requiresEffort, suppressWhenOff };
+		const dialog = openDialog({
+			store,
+			settings: testSettings(),
+			models: { ...fakeModels(), list: () => [model], resolve: () => model },
+			pi: { setModel: async () => true, setThinkingLevel: () => {} },
+			done: () => {},
+		});
+
+		await dialog.processInput("\tt");
+		expect(dialog.debugState().pickEffort).toMatchObject({ selectedItemLabel: expected });
+		expect(dialog.render(100).join("\n").includes("No reasoning")).toBe(offersOff);
+		await dialog.processInput("\x1b");
+		expect(store.profiles[0]?.models.default).toBe("provider-a/model-1:off");
+	});
+
 	test("model picker offers only models eligible for the selected role", async () => {
 		const store = new ProfileStore({ agentDir: dir });
 		await store.load();
